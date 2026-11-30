@@ -1,6 +1,6 @@
 # Super Productivity Work Sessions
 
-Give your assistant a short brief to create an open Super Productivity task with a clear title and Markdown notes. You can also ask it to find and polish an existing task. The task-only mode leaves timers and completion state untouched.
+Give your assistant a short brief to create an open Super Productivity task with a clear title and Markdown checklist. You can also ask it to find and polish an existing task, add a child task, mark it done, or reopen it.
 
 ## Install the command
 
@@ -31,6 +31,8 @@ hermes mcp add super-productivity-work --command $spCommand --args stdio --task-
 hermes mcp test super-productivity-work
 ```
 
+When the bridge is installed in editable mode, a fresh MCP connection loads code from this checkout. After updating it, open a new local Codex chat or run `/reload-mcp` in Hermes.
+
 For a local client that reads an `mcpServers` JSON object, pass the path it expects. The command adds the server entry and preserves other entries. It includes the executable path and arguments so the client can launch the command from any directory.
 
 ```powershell
@@ -42,8 +44,12 @@ Try these messages in either assistant.
 - “Create a Super Productivity task in Work. Investigate why invoice retries create duplicates. Include steps to reproduce it and verify the fix.”
 - “Find my duplicate-invoice task and polish its title and description. Keep the existing links and checklist state.”
 - “Find the tax export task in Work and add this to its description. Confirm the Canadian export includes GST and HST.”
+- “Create a child task under my SSO integration task to test Session expiration.”
+- “Mark my tax export task done” or “Reopen my tax export task.”
 
 For a named task, the assistant searches first, asks you to select a match when needed, and reads the selected task before editing it. New tasks go to the Inbox unless you ask for a named project. [Task workflow prompt](sp_bridge/agent.py)
+
+To create a child, pass `parent_task_id` to `create_task` in place of `project_id`. The result includes the child's `id`, `parent_id`, and inherited `project_id`. Use `get_task` on the parent to see the child in `subtask_ids`. To mark a task done or reopen it, use `set_task_done` with `is_done: true` or `is_done: false`. An already running timer continues, as it does with the app's Done button. [Super Productivity task API](https://super-productivity.com/docs/reference/api/#task-endpoints) · [Time tracking on completion](https://super-productivity.com/docs/explanation/how-time-is-logged/#marking-tasks-complete)
 
 The agent writes titles and checklist items in Persian, even when the brief is in English. Technical terms and acronyms such as `SSO`, `API`, and `Session` stay in English, and code identifiers, commands, filenames, and links retain their original spelling. Each action uses its own checkbox. Use `- [ ]` for open items and `- [x]` for work already completed. Super Productivity lets you toggle the rendered checkboxes in the task notes. [Super Productivity task notes](https://super-productivity.com/docs/explanation/task-notes/)
 
@@ -63,7 +69,7 @@ Agents should use a fresh request ID for each task and reuse that ID with the or
 - SuperSync’s hosted MCP captures new Inbox tasks. The official desktop MCP additionally supports reading tasks and notes. For this workflow, task edits and timer control are available through the desktop REST API. [Super Productivity API reference](https://super-productivity.com/docs/reference/api/)
 - SP Local Go Bridge is a ready-made desktop alternative with individual task, notes, and timer operations. An assistant can compose those operations. This project provides `start_work` and `finish_work` as single calls and exposes the same operations through FastAPI. [SP Local Go Bridge](https://github.com/CameronBrooks11/super-productivity-local-gobridge)
 
-The MCP URL is for assistants running on the same machine. You can keep using the browser app to view synced tasks. Clients configured with `stdio --task-only` get six tools for finding, creating and editing tasks. HTTP and plain `stdio` also expose the explicit work-session tools.
+The MCP URL is for assistants running on the same machine. You can keep using the browser app to view synced tasks. Clients configured with `stdio --task-only` get seven tools for finding, creating, editing, and completing tasks. HTTP and plain `stdio` also expose the explicit work-session tools.
 
 ## Development
 

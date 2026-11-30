@@ -6,6 +6,7 @@ from pydantic import (
     BaseModel,
     ConfigDict,
     Field,
+    StrictBool,
     StringConstraints,
     model_validator,
 )
@@ -38,6 +39,17 @@ class CreateInput(Input):
     request_id: Identifier
     notes: ChecklistNotes
     project_id: Identifier | None = None
+    parent_task_id: Identifier | None = None
+
+    @model_validator(mode="after")
+    def validate_destination(self) -> Self:
+        if self.parent_task_id is not None and self.project_id is not None:
+            raise ValueError("Supply either parent_task_id or project_id. A child uses its parent's project.")
+        return self
+
+
+class SetDoneInput(Input):
+    is_done: StrictBool
 
 
 class StartInput(Input):
@@ -93,6 +105,7 @@ class TaskSummary(DesktopData):
 
 class Task(TaskSummary):
     notes: str = ""
+    parent_id: Identifier | None = Field(default=None, validation_alias="parentId")
     subtask_ids: list[Identifier] = Field(default_factory=list, validation_alias="subTaskIds")
 
 

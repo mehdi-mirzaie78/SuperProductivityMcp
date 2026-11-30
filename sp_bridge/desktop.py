@@ -54,8 +54,14 @@ class Desktop:
             raise invalid_response()
         return task
 
-    async def create(self, title: str, project_id: str, notes: str | None = None) -> Task:
-        payload: dict[str, str | bool] = {"title": title, "projectId": project_id, "isIgnoreShortSyntax": True}
+    async def create(
+        self, title: str, *, project_id: str, notes: str | None, parent_task_id: str | None,
+    ) -> Task:
+        payload: dict[str, str | bool] = {"title": title, "isIgnoreShortSyntax": True}
+        if parent_task_id is not None:
+            payload["parentId"] = parent_task_id
+        else:
+            payload["projectId"] = project_id
         if notes is not None:
             payload["notes"] = notes
         return await self._request("POST", "/tasks", Task, json=payload)
@@ -118,6 +124,10 @@ class Desktop:
             return BridgeError(404, "TASK_NOT_FOUND", "The active task was not found.")
         if status == 404 and code == "PROJECT_NOT_FOUND":
             return BridgeError(404, "PROJECT_NOT_FOUND", "The active project was not found.")
+        if status == 404 and code == "PARENT_NOT_FOUND":
+            return BridgeError(404, "PARENT_NOT_FOUND", "The active parent task was not found.")
+        if status == 400 and code == "INVALID_PARENT":
+            return BridgeError(422, "INVALID_PARENT", "Choose a top-level task as the parent.")
         if status == 400 and code in ("INVALID_INPUT", "UNSUPPORTED_FIELD"):
             return BridgeError(422, "DESKTOP_REJECTED_INPUT", "Super Productivity rejected the task fields.")
         if status == 503 and code == "APP_NOT_READY":

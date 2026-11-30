@@ -4,7 +4,7 @@ from typing import Annotated, Any, TypeVar
 from mcp.server import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 from mcp.types import ToolAnnotations
-from pydantic import BaseModel, Field, ValidationError
+from pydantic import BaseModel, Field, StrictBool, ValidationError
 
 from . import __version__
 from .desktop import BridgeError
@@ -50,7 +50,8 @@ Example item: `- [ ] بررسی ایجاد Session پس از ورود با SSO`.
 
 Create: turn the brief into a specific title and checklist. Use facts the
 user supplied or work you directly observed, and ask about gaps that materially affect the task.
-Look up a named project or use the Inbox. Call create_task with a fresh request ID such as a UUID.
+Look up a named project or use the Inbox. When asked for a child task, select the parent and pass
+parent_task_id so the child inherits its project. Call create_task with a fresh request ID such as a UUID.
 For retries reuse the original request ID and fields. If the outcome is uncertain, search by title
 to locate the task before attempting another create.
 
@@ -58,6 +59,9 @@ Polish: search by title and ask the user to choose if multiple results fit. For 
 still in the active list, search with include_done=true. Read the selected task with get_task
 before editing it. Retain its facts, links and checklist state, and send only the fields the user
 asked to change. Confirm the saved title or notes after the write.
+
+Completion: when asked to mark a task done or reopen it, call set_task_done on the selected task ID.
+Use is_done=true to mark done or is_done=false to reopen, and report the saved state.
 """
 
 WORK_SESSION = """Manage a timer only when the user explicitly requests tracking, pausing, or ending a tracked session.
@@ -134,13 +138,19 @@ def create_mcp(workflow: Callable[[], Workflow], *, task_only: bool = False) -> 
     @server.tool()
     async def create_task(
         title: Title, request_id: Identifier, notes: Notes, project_id: Identifier | None = None,
+        parent_task_id: Identifier | None = None,
     ) -> Task:
         """Save a Persian title and Markdown checklist with technical terms in English.
 
         In notes, write one specific action per line using `- [ ]` or `- [x]` for confirmed work.
-        The Inbox is the default. Use a new request_id for each task and reuse it for retries.
+        The Inbox is the default. For a child task, supply parent_task_id in place of project_id.
+        The child inherits its parent's project and the result includes its parent_id.
+        Use a new request_id for each task and reuse it for retries.
         """
-        command = _parse(CreateInput, title=title, request_id=request_id, notes=notes, project_id=project_id)
+        command = _parse(
+            CreateInput, title=title, request_id=request_id, notes=notes, project_id=project_id,
+            parent_task_id=parent_task_id,
+        )
         return await _invoke(workflow().create_task(command))
 
     @server.tool()
@@ -152,6 +162,14 @@ def create_mcp(workflow: Callable[[], Workflow], *, task_only: bool = False) -> 
         """
         command = _parse(UpdateInput, title=title, notes=notes)
         return await _invoke(workflow().update_task(task_id, command))
+
+    @server.tool()
+    async def set_task_done(task_id: Identifier, is_done: StrictBool) -> Task:
+        """Mark a task done (true) or reopen it (false) and return the saved is_done.
+
+        A running timer continues, matching Super Productivity's Done button.
+        """
+        return await _invoke(workflow().set_task_done(task_id, is_done))
 
     if task_only:
         return server

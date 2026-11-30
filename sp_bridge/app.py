@@ -26,6 +26,7 @@ from .models import (
     PauseResult,
     Project,
     Search,
+    SetDoneInput,
     StartInput,
     StartResult,
     Status,
@@ -142,6 +143,10 @@ def create_app(
     @api.patch("/tasks/{task_id}")
     async def update_task(task_id: Identifier, command: UpdateInput) -> Task:
         return await workflow().update_task(task_id, command)
+
+    @api.put("/tasks/{task_id}/done")
+    async def set_task_done(task_id: Identifier, command: SetDoneInput) -> Task:
+        return await workflow().set_task_done(task_id, command.is_done)
 
     @api.post("/work/start")
     async def start_work(command: StartInput) -> StartResult:

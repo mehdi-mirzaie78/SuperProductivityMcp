@@ -132,14 +132,16 @@ class InstalledStdioTest(IsolatedAsyncioTestCase):
                 self.assertIn("Keep technical terms and acronyms in English", instructions)
                 tools = {tool.name: tool for tool in (await session.list_tools()).tools}
                 self.assertEqual(set(tools), {
-                    "get_status", "list_tasks", "list_projects", "get_task", "create_task", "update_task",
+                    "get_status", "list_tasks", "list_projects", "get_task", "create_task", "update_task", "set_task_done",
                 })
+                self.assertEqual(set(tools["set_task_done"].input_schema["required"]), {"task_id", "is_done"})
                 annotations = tools["get_status"].annotations
                 assert annotations is not None
                 self.assertIs(annotations.read_only_hint, True)
                 self.assertIs(annotations.open_world_hint, False)
                 create_task = tools["create_task"]
                 self.assertIn("notes", create_task.input_schema["required"])
+                self.assertIn("parent_task_id", create_task.input_schema["properties"])
                 description = create_task.description
                 assert description is not None
                 self.assertIn("technical terms in English", description)

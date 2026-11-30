@@ -109,15 +109,28 @@ class Workflow:
             await self.desktop.task(task_id)
             return await self.desktop.update(task_id, command.model_dump(exclude_none=True))
 
+    async def set_task_done(self, task_id: str, is_done: bool) -> Task:
+        async with self._mutation():
+            task = await self.desktop.task(task_id)
+            if task.is_done == is_done:
+                return task
+            return await self.desktop.update(task_id, {"isDone": is_done})
+
     async def create_task(self, command: CreateInput) -> Task:
         project_id = command.project_id or INBOX_PROJECT
-        fields = ["create_task", command.title, project_id, command.notes]
+        if command.parent_task_id is None:
+            fields = ["create_task", command.title, project_id, command.notes]
+        else:
+            fields = ["create_subtask", command.title, command.parent_task_id, command.notes]
         fingerprint = sha256(json.dumps(fields).encode()).hexdigest()
         async with self._mutation():
             creation = self.journal.lookup(command.request_id)
             if creation is not None:
                 return await self._saved_task(creation, fingerprint)
-            return await self._create_task(command.request_id, fingerprint, command.title, project_id, command.notes)
+            return await self._create_task(
+                command.request_id, fingerprint, command.title, project_id, command.notes,
+                parent_task_id=command.parent_task_id,
+            )
 
     async def start_work(self, command: StartInput) -> StartResult:
         async with self._mutation():
@@ -168,15 +181,27 @@ class Workflow:
 
     async def _create_task(
         self, request_id: str, fingerprint: str, title: str, project_id: str, notes: str | None = None,
+        *, parent_task_id: str | None = None,
     ) -> Task:
-        if project_id != INBOX_PROJECT and not any(
+        if parent_task_id is not None:
+            try:
+                parent = await self.desktop.task(parent_task_id)
+            except BridgeError as error:
+                if error.detail.code == "TASK_NOT_FOUND":
+                    raise BridgeError(404, "PARENT_NOT_FOUND", "The active parent task was not found.") from None
+                raise
+            if parent.parent_id is not None:
+                raise BridgeError(422, "INVALID_PARENT", "Choose a top-level task as the parent.")
+        elif project_id != INBOX_PROJECT and not any(
             project.id == project_id for project in await self.desktop.projects()
         ):
             raise BridgeError(404, "PROJECT_NOT_FOUND", "The active project was not found.")
         if not self.journal.reserve(request_id, fingerprint):
             raise BridgeError(409, "REQUEST_IN_PROGRESS", "Retry the original call with the same request ID.")
         try:
-            task = await self.desktop.create(title, project_id, notes)
+            task = await self.desktop.create(
+                title, project_id=project_id, notes=notes, parent_task_id=parent_task_id,
+            )
         except BridgeError as error:
             if error.detail.outcome_unknown:
                 raise self._uncertain_creation() from None
@@ -187,7 +212,12 @@ class Workflow:
         except BridgeError as error:
             error.detail.task_id = task.id
             raise
-        if task.title != title or task.project_id != project_id or (notes is not None and task.notes != notes):
+        if (
+            task.title != title
+            or task.parent_id != parent_task_id
+            or (parent_task_id is None and task.project_id != project_id)
+            or (notes is not None and task.notes != notes)
+        ):
             raise BridgeError(
                 502, "CREATED_TASK_DIFFERS", "The created task has different fields. Inspect the returned task ID.",
                 task_id=task.id,

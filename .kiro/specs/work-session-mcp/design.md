@@ -22,8 +22,10 @@ FastAPI and the MCP Python SDK share one workflow service in a single local proc
 | `GET /status` | `get_status` | Current local task and remote tracking presence |
 | `GET /projects` | `list_projects` | Find an active project ID |
 | `GET /tasks` | `list_tasks` | Search active tasks, optional project and completed filters |
+| `POST /tasks` | `create_task` | Create a task in a project or under a parent |
 | `GET /tasks/{task_id}` | `get_task` | Read title, notes and duration for a selected task |
 | `PATCH /tasks/{task_id}` | `update_task` | Set title, notes or both |
+| `PUT /tasks/{task_id}/done` | `set_task_done` | Set completion or reopen with an explicit boolean |
 | `POST /work/start` | `start_work` | Start an existing task or create and start one |
 | `POST /work/pause` | `pause_work` | Stop the timer for the selected task |
 | `POST /work/finish` | `finish_work` | Stop this task if running, append summary and save |
@@ -51,8 +53,14 @@ The generated JSON stores the installed command path and `stdio` argument. Each 
 
 `create_task` and `POST /tasks` share the same desktop `POST /tasks` adapter and journal as `start_work`. The new request fingerprint includes the operation and notes, with the original `start_work` fingerprint kept for persisted retries. Creating or editing a task uses task endpoints and never requests a timer change. Literal titles keep markers such as issue numbers visible in the title. The `task_workflow` prompt asks the agent to search, retrieve and preserve existing details when polishing a task.
 
-`stdio --task-only` exposes six tools for reading status, listing projects and tasks, reading a task, creating a task and editing its title or notes. Generated MCP config and the Codex and Hermes Agent registrations use that option. The normal stdio and HTTP catalogs continue to expose explicit timer operations alongside task tools. Hermes uses the installed executable's absolute path and reads the same per-user bridge settings. [Hermes MCP documentation](https://hermes-agent.nousresearch.com/docs/user-guide/features/mcp)
+`stdio --task-only` exposes tools for reading status, listing projects and tasks, reading a task, creating a task, editing its title or notes, and setting completion. Generated MCP config and the Codex and Hermes Agent registrations use that option. The normal stdio and HTTP catalogs continue to expose explicit timer operations alongside task tools. Hermes uses the installed executable's absolute path and reads the same per-user bridge settings. [Hermes MCP documentation](https://hermes-agent.nousresearch.com/docs/user-guide/features/mcp)
 
 ## Checklist descriptions
 
 The shared input models enforce the checklist for new tasks and edits to notes on both REST and MCP. They validate the text before calling the workflow and pass valid checklist text through intact. Task response models accept legacy free-form notes, so an agent can read them before rewriting the description. MCP instructions and tool descriptions direct clients to write Persian titles and actionable checklist items, keep technical terms in English, and preserve literal identifiers, checked state, and links. The task notes editor renders the checklist as toggleable items. [Super Productivity task notes](https://super-productivity.com/docs/explanation/task-notes/)
+
+## Completion and child creation
+
+`set_task_done` gets the active task and PATCHes only `isDone` when the saved state differs. The desktop route and the UI's Done button use the same task update, so the timer continues if it was already running. The bridge verifies the returned completion state and leaves tracking to the desktop app. [Desktop API](https://super-productivity.com/docs/reference/api/#task-endpoints) · [Time tracking on completion](https://super-productivity.com/docs/explanation/how-time-is-logged/#marking-tasks-complete)
+
+Child creation validates an active top-level parent and sends `parentId` in the native `POST /tasks` call so Super Productivity links the child and assigns its project. The child request fingerprint contains the supplied parent ID and preserves the existing fingerprint for top-level requests. The bridge verifies the returned `parent_id` and accepts the project assigned by the desktop app, including when the parent changes projects between validation and creation. Reading the parent uses the existing `subtask_ids` field. [Desktop task creation contract](https://super-productivity.com/docs/reference/api/#task-endpoints)

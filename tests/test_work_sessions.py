@@ -27,16 +27,21 @@ class DesktopSimulation:
         self.patch_loses_response = False
         self.reject_start = False
         self.status_delay = 0.0
+        self.archived_projects: set[str] = set()
+        self.parent_project_on_create: str | None = None
         self.app = FastAPI()
         self.app.add_api_route("/{path:path}", self.handle, methods=["GET", "POST", "PATCH"])
 
-    def add_task(self, title="Existing task", project="INBOX_PROJECT", notes="") -> dict:
+    def add_task(self, title="Existing task", project="INBOX_PROJECT", notes="", *, parent_id=None) -> dict:
         task_id = f"task-{len(self.tasks) + 1}"
         task = {
             "id": task_id, "title": title, "projectId": project, "notes": notes,
             "isDone": False, "timeSpent": 0, "subTaskIds": [],
         }
         self.tasks[task_id] = task
+        if parent_id is not None:
+            task["parentId"] = parent_id
+            self.tasks[parent_id]["subTaskIds"].append(task_id)
         return task
 
     @staticmethod
@@ -74,8 +79,21 @@ class DesktopSimulation:
         if path == "tasks" and request.method == "POST":
             body = await request.json()
             assert body.pop("isIgnoreShortSyntax") is True
-            assert set(body) <= {"title", "projectId", "notes"}
-            task = self.add_task(body["title"], body["projectId"], body.get("notes", ""))
+            if "parentId" in body:
+                assert set(body) <= {"title", "parentId", "notes"}
+                parent = self.tasks.get(body["parentId"])
+                if parent is None:
+                    return self.error("PARENT_NOT_FOUND", 404)
+                if parent.get("parentId"):
+                    return self.error("INVALID_PARENT", 400)
+                if self.parent_project_on_create is not None:
+                    parent["projectId"] = self.parent_project_on_create
+                task = self.add_task(
+                    body["title"], parent["projectId"], body.get("notes", ""), parent_id=parent["id"],
+                )
+            else:
+                assert set(body) <= {"title", "projectId", "notes"}
+                task = self.add_task(body["title"], body["projectId"], body.get("notes", ""))
             if self.create_loses_response:
                 raise httpx.ReadTimeout("Write committed before the simulated timeout")
             return self.ok(task, 201)
@@ -96,6 +114,8 @@ class DesktopSimulation:
                 return self.ok({"currentTaskId": self.current})
             if len(parts) == 2 and request.method == "GET":
                 assert request.query_params.get("source") == "active"
+                if task["projectId"] in self.archived_projects:
+                    return self.error("TASK_NOT_FOUND", 404)
                 return self.ok(task)
             if len(parts) == 2 and request.method == "PATCH":
                 body = await request.json()
@@ -138,7 +158,7 @@ class WorkSessionsTest(IsolatedAsyncioTestCase):
         ):
             await session.initialize()
             tools = await session.list_tools()
-            self.assertEqual(len(tools.tools), 9)
+            self.assertEqual(len(tools.tools), 10)
             projects = await session.call_tool("list_projects", {})
             self.assertFalse(projects.is_error, projects.content)
             prompt = await session.get_prompt("work_session")
@@ -217,6 +237,111 @@ class WorkSessionsTest(IsolatedAsyncioTestCase):
             self.assertEqual(changed["time_spent_ms"], 0)
         self.assertEqual(self.desktop.current, "task-1")
         self.assertEqual(self.desktop.writes, [("POST", "tasks"), ("PATCH", "tasks/task-2")])
+
+    async def test_set_task_done_is_explicit_retry_safe_and_keeps_native_timer(self):
+        task = self.desktop.add_task(notes="Existing notes")
+        task_id = task["id"]
+        self.desktop.current = task_id
+        async with (
+            self.bridge() as (app, rest),
+            httpx2.AsyncClient(transport=httpx2.ASGITransport(app=app), headers=self.headers) as mcp_http,
+            streamable_http_client(f"{self.base_url}/mcp", http_client=mcp_http) as streams,
+            ClientSession(*streams, read_timeout_seconds=8) as session,
+        ):
+            await session.initialize()
+            for _ in range(2):
+                done = await session.call_tool("set_task_done", {"task_id": task_id, "is_done": True})
+                self.assertFalse(done.is_error, done.content)
+                result = done.structured_content
+                assert result is not None
+                self.assertIs(result["is_done"], True)
+                self.assertEqual(result["notes"], "Existing notes")
+                self.assertEqual(self.desktop.current, task_id)
+            invalid = await rest.put(f"/tasks/{task_id}/done", json={"is_done": "false"})
+            self.assertEqual(invalid.status_code, 422)
+            for _ in range(2):
+                reopened = await rest.put(f"/tasks/{task_id}/done", json={"is_done": False})
+                self.assertEqual(reopened.status_code, 200)
+                self.assertIs(reopened.json()["is_done"], False)
+                self.assertEqual(self.desktop.current, task_id)
+        self.assertEqual(self.desktop.writes, [("PATCH", f"tasks/{task_id}")] * 2)
+
+    async def test_child_create_inherits_project_and_reuses_request_across_restarts(self):
+        parent = self.desktop.add_task(project="WORK")
+        other_parent = self.desktop.add_task()
+        command = {
+            "title": "آزمایش Session", "notes": "- [ ] بررسی Session پس از ورود با SSO",
+            "request_id": "child-create", "parent_task_id": parent["id"],
+        }
+        async with (
+            self.bridge() as (app, _),
+            httpx2.AsyncClient(transport=httpx2.ASGITransport(app=app), headers=self.headers) as mcp_http,
+            streamable_http_client(f"{self.base_url}/mcp", http_client=mcp_http) as streams,
+            ClientSession(*streams, read_timeout_seconds=8) as session,
+        ):
+            await session.initialize()
+            child = await session.call_tool("create_task", command)
+            self.assertFalse(child.is_error, child.content)
+            saved = child.structured_content
+            assert saved is not None
+            self.assertEqual(saved["parent_id"], parent["id"])
+            self.assertEqual(saved["project_id"], "WORK")
+            self.assertEqual(saved["notes"], command["notes"])
+        async with self.bridge() as (_, rest):
+            replay = await rest.post("/tasks", json=command)
+            self.assertEqual(replay.json(), saved)
+            parent_readback = await rest.get(f"/tasks/{parent['id']}")
+            self.assertEqual(parent_readback.json()["subtask_ids"], [saved["id"]])
+            conflict = await rest.post("/tasks", json={**command, "parent_task_id": other_parent["id"]})
+            self.assertEqual(conflict.status_code, 409)
+            self.assertEqual(conflict.json()["error"]["code"], "REQUEST_ID_REUSED")
+        self.assertEqual(self.desktop.writes, [("POST", "tasks")])
+
+    async def test_child_create_inherits_project_when_parent_moves_during_creation(self):
+        parent = self.desktop.add_task(project="WORK")
+        self.desktop.parent_project_on_create = "NEW_WORK"
+        async with self.bridge() as (_, rest):
+            response = await rest.post("/tasks", json={
+                "title": "Child", "notes": "- [ ] Verify setup",
+                "request_id": "child-create", "parent_task_id": parent["id"],
+            })
+        self.assertEqual(response.status_code, 200)
+        child = response.json()
+        self.assertEqual(child["project_id"], "NEW_WORK")
+        self.assertEqual(child["parent_id"], parent["id"])
+        self.assertEqual(parent["subTaskIds"], [child["id"]])
+
+    async def test_invalid_parent_never_creates_a_top_level_task(self):
+        parent = self.desktop.add_task()
+        child = self.desktop.add_task(parent_id=parent["id"])
+        archived = self.desktop.add_task(project="OLD")
+        self.desktop.archived_projects.add("OLD")
+        command = {"title": "Child", "notes": "- [ ] Verify setup", "request_id": "child-create"}
+        async with self.bridge() as (_, rest):
+            for invalid_parent, status, code in (
+                ("absent", 404, "PARENT_NOT_FOUND"),
+                (archived["id"], 404, "PARENT_NOT_FOUND"),
+                (child["id"], 422, "INVALID_PARENT"),
+            ):
+                response = await rest.post("/tasks", json={**command, "parent_task_id": invalid_parent})
+                self.assertEqual(response.status_code, status)
+                self.assertEqual(response.json()["error"]["code"], code)
+            both = await rest.post("/tasks", json={**command, "parent_task_id": parent["id"], "project_id": "WORK"})
+            self.assertEqual(both.status_code, 422)
+        self.assertEqual(self.desktop.writes, [])
+
+    async def test_child_create_timeout_after_commit_does_not_duplicate(self):
+        parent = self.desktop.add_task()
+        self.desktop.create_loses_response = True
+        command = {
+            "title": "Child", "notes": "- [ ] Verify setup", "request_id": "child-create", "parent_task_id": parent["id"],
+        }
+        for _ in range(2):
+            async with self.bridge() as (_, rest):
+                response = await rest.post("/tasks", json=command)
+                self.assertEqual(response.json()["error"]["code"], "CREATE_OUTCOME_UNKNOWN")
+        self.assertEqual(len(parent["subTaskIds"]), 1)
+        self.assertEqual(self.desktop.writes, [("POST", "tasks")])
 
     async def test_created_task_survives_restarts_and_replay_does_not_restart_timer(self):
         new_task = {"title": "New", "request_id": "request"}

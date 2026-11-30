@@ -49,7 +49,7 @@ As a user, I want the assistant to produce a useful work log from what I actuall
 - **6.1** WHEN an agent supplies a title, checklist notes, an optional project ID and a request ID, the bridge SHALL create an open task and return its ID. It SHALL use the Inbox by default and leave timer state untouched, including while another task is tracked.
 - **6.2** The bridge SHALL reuse the creation journal to recover a retried create request. A request ID used for `create_task` SHALL remain distinct from a request for `start_work`.
 - **6.3** WHEN the user asks to polish a specific task, the assistant SHALL search for that task, read its full notes, resolve ambiguous matches with the user and update the requested fields using the selected task ID. The assistant SHALL preserve facts, links and checklist state unless the user asks to change them.
-- **6.4** A task-only stdio server SHALL expose task search, detail, project selection, creation and editing. Its catalog SHALL exclude operations that change timers or completion state. Set up Codex and Hermes Agent with this catalog.
+- **6.4** A task-only stdio server SHALL expose task search, detail, project selection, creation, editing and explicit completion. Its catalog SHALL exclude work-session timer controls. Set up Codex and Hermes Agent with this catalog.
 
 ## 7. Use checklists in task descriptions
 
@@ -57,3 +57,11 @@ As a user, I want the assistant to produce a useful work log from what I actuall
 - **7.2** WHEN the assistant drafts or polishes notes, it SHALL write one actionable item per checkbox. It SHALL default new work to unchecked and preserve verified completion and relevant links during a rewrite.
 - **7.3** The task tools SHALL continue to read existing free-form notes and allow title-only edits of those tasks.
 - **7.4** WHEN the assistant drafts or polishes task text, it SHALL write titles and checklist items in Persian regardless of the brief's language. Technical terms and acronyms SHALL remain in English. Literal identifiers, commands, filenames, and URLs SHALL retain their spelling and case.
+
+## 8. Set completion and create child tasks
+
+- **8.1** WHEN the caller supplies a task ID and an explicit `is_done` boolean, the bridge SHALL set that state and return the saved `is_done`. IF the task is already in that state, THEN the bridge SHALL return it without another write.
+- **8.2** The bridge SHALL use the native task completion path so marking a task done or reopening it has the same timer behavior as the app's Done button.
+- **8.3** WHEN `create_task` receives a valid `parent_task_id`, the bridge SHALL create a direct child through the desktop API, inherit the parent's project, and return the child ID and parent ID. `get_task` on the parent SHALL show the child in `subtask_ids`.
+- **8.4** IF the parent is missing, inactive, or itself a child, or both `parent_task_id` and `project_id` are supplied, THEN the bridge SHALL return an error before creating a task.
+- **8.5** The bridge SHALL use the existing request journal for child creation. Retrying with the same request ID and inputs SHALL return the same child when the outcome is known. Changing the parent or other creation input under the same ID SHALL return a conflict.
