@@ -1,4 +1,4 @@
-from collections.abc import AsyncIterator
+from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 from typing import Any, TypeVar
 
@@ -131,7 +131,7 @@ class Desktop:
 @asynccontextmanager
 async def desktop_session(
     token: str, *, transport: httpx.AsyncBaseTransport | None = None,
-) -> AsyncIterator[Desktop]:
+) -> AsyncGenerator[Desktop, None]:
     async with httpx.AsyncClient(
         base_url=DESKTOP_URL,
         headers={"Authorization": f"Bearer {token}"},

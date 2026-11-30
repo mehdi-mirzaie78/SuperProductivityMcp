@@ -1,16 +1,25 @@
 import asyncio
+import json
+import sqlite3
 from contextlib import asynccontextmanager, closing
 from dataclasses import dataclass
 from hashlib import sha256
-import json
 from pathlib import Path
-import sqlite3
 
 from filelock import AsyncFileLock, Timeout
 
-from .desktop import BridgeError, Desktop, INBOX_PROJECT
+from .desktop import INBOX_PROJECT, BridgeError, Desktop
 from .models import (
-    CreateInput, FinishInput, FinishResult, PauseResult, StartInput, StartResult, Status, Task, TaskPage, UpdateInput,
+    CreateInput,
+    FinishInput,
+    FinishResult,
+    PauseResult,
+    StartInput,
+    StartResult,
+    Status,
+    Task,
+    TaskPage,
+    UpdateInput,
 )
 
 

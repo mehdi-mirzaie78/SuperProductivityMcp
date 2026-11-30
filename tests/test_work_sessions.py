@@ -10,6 +10,7 @@ from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 from mcp.client import ClientSession
 from mcp.client.streamable_http import streamable_http_client
+from mcp.types import TextContent
 
 from sp_bridge.app import Settings, create_app
 
@@ -25,7 +26,7 @@ class DesktopSimulation:
         self.create_loses_response = False
         self.patch_loses_response = False
         self.reject_start = False
-        self.status_delay = 0
+        self.status_delay = 0.0
         self.app = FastAPI()
         self.app.add_api_route("/{path:path}", self.handle, methods=["GET", "POST", "PATCH"])
 
@@ -129,39 +130,42 @@ class WorkSessionsTest(IsolatedAsyncioTestCase):
             yield app, client
 
     async def test_mcp_starts_and_finishes_same_task_rest_can_read(self):
-        async with self.bridge() as (app, rest), httpx2.AsyncClient(
-            transport=httpx2.ASGITransport(app=app), headers=self.headers,
-        ) as mcp_http:
-            async with streamable_http_client(f"{self.base_url}/mcp", http_client=mcp_http) as streams:
-                async with ClientSession(*streams, read_timeout_seconds=8) as session:
-                    await session.initialize()
-                    tools = await session.list_tools()
-                    self.assertEqual(len(tools.tools), 9)
-                    projects = await session.call_tool("list_projects", {})
-                    self.assertFalse(projects.is_error, projects.content)
-                    prompt = await session.get_prompt("work_session")
-                    self.assertIn("directly observed", prompt.messages[0].content.text)
-                    result = await session.call_tool("start_work", {
-                        "title": " Investigate #123 ", "project_id": "WORK", "request_id": "session-1",
-                    })
-                    self.assertFalse(result.is_error, result.content)
-                    self.assertTrue(result.structured_content["tracking"])
-                    task_id = result.structured_content["task"]["id"]
-                    search = (await rest.get("/tasks", params={"query": "#123", "project_id": "WORK"})).json()
-                    self.assertEqual(search["tasks"][0]["title"], "Investigate #123")
-                    self.assertNotIn("notes", search["tasks"][0])
-                    notes_update = await rest.patch(f"/tasks/{task_id}", json={"notes": "- [ ] Verify the import"})
-                    self.assertEqual(notes_update.status_code, 200)
-                    completion = await session.call_tool("finish_work", {
-                        "task_id": task_id, "title": "Fix #123 import errors", "summary": "- Added import validation",
-                    })
-                    self.assertFalse(completion.is_error, completion.content)
-                    saved = completion.structured_content["task"]
-                    self.assertEqual(saved["notes"], "- [ ] Verify the import\n\n- Added import validation")
-                    self.assertEqual(saved["time_spent_ms"], 15000)
-                    self.assertTrue(saved["is_done"])
-                    self.assertIsNone(self.desktop.current)
-                    self.assertEqual((await rest.get(f"/tasks/{task_id}")).json(), saved)
+        async with (
+            self.bridge() as (app, rest),
+            httpx2.AsyncClient(transport=httpx2.ASGITransport(app=app), headers=self.headers) as mcp_http,
+            streamable_http_client(f"{self.base_url}/mcp", http_client=mcp_http) as streams,
+            ClientSession(*streams, read_timeout_seconds=8) as session,
+        ):
+            await session.initialize()
+            tools = await session.list_tools()
+            self.assertEqual(len(tools.tools), 9)
+            projects = await session.call_tool("list_projects", {})
+            self.assertFalse(projects.is_error, projects.content)
+            prompt = await session.get_prompt("work_session")
+            message = prompt.messages[0].content
+            assert isinstance(message, TextContent)
+            self.assertIn("directly observed", message.text)
+            result = await session.call_tool("start_work", {
+                "title": " Investigate #123 ", "project_id": "WORK", "request_id": "session-1",
+            })
+            self.assertFalse(result.is_error, result.content)
+            self.assertTrue(result.structured_content["tracking"])
+            task_id = result.structured_content["task"]["id"]
+            search = (await rest.get("/tasks", params={"query": "#123", "project_id": "WORK"})).json()
+            self.assertEqual(search["tasks"][0]["title"], "Investigate #123")
+            self.assertNotIn("notes", search["tasks"][0])
+            notes_update = await rest.patch(f"/tasks/{task_id}", json={"notes": "- [ ] Verify the import"})
+            self.assertEqual(notes_update.status_code, 200)
+            completion = await session.call_tool("finish_work", {
+                "task_id": task_id, "title": "Fix #123 import errors", "summary": "- Added import validation",
+            })
+            self.assertFalse(completion.is_error, completion.content)
+            saved = completion.structured_content["task"]
+            self.assertEqual(saved["notes"], "- [ ] Verify the import\n\n- Added import validation")
+            self.assertEqual(saved["time_spent_ms"], 15000)
+            self.assertTrue(saved["is_done"])
+            self.assertIsNone(self.desktop.current)
+            self.assertEqual((await rest.get(f"/tasks/{task_id}")).json(), saved)
         self.assertEqual(self.desktop.writes, [
             ("POST", "tasks"), ("POST", "tasks/task-1/start"), ("PATCH", "tasks/task-1"),
             ("POST", "task-control/stop"), ("PATCH", "tasks/task-1"),

@@ -1,24 +1,37 @@
+import os
+import re
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
-import os
 from pathlib import Path
-import re
 from secrets import compare_digest
 from typing import Annotated
 
+import httpx
 from fastapi import APIRouter, Depends, FastAPI, Query, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from fastapi.security import HTTPBearer
-import httpx
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 from . import __version__
 from .agent import create_mcp
 from .desktop import BridgeError, desktop_session
 from .models import (
-    CreateInput, ErrorResponse, FinishInput, FinishResult, Identifier, PauseInput, PauseResult, Project,
-    Search, StartInput, StartResult, Status, Task, TaskPage, UpdateInput,
+    CreateInput,
+    ErrorResponse,
+    FinishInput,
+    FinishResult,
+    Identifier,
+    PauseInput,
+    PauseResult,
+    Project,
+    Search,
+    StartInput,
+    StartResult,
+    Status,
+    Task,
+    TaskPage,
+    UpdateInput,
 )
 from .workflow import CreationJournal, Workflow
 

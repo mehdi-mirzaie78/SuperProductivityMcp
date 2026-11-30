@@ -1,17 +1,17 @@
 import argparse
 import asyncio
-from getpass import GetPassWarning, getpass
 import json
 import os
+import sys
+import warnings
+from getpass import GetPassWarning, getpass
 from pathlib import Path
 from secrets import token_urlsafe
-import sys
 from tempfile import NamedTemporaryFile
 from typing import Any
-import warnings
 
-from platformdirs import user_config_path
 import uvicorn
+from platformdirs import user_config_path
 
 from . import __version__
 from .agent import create_mcp
@@ -31,7 +31,7 @@ def read_json(path: Path) -> dict[str, Any]:
     except (ValueError, UnicodeError):
         raise ValueError(f"Expected a JSON object in {path}.") from None
     if not isinstance(data, dict):
-        raise ValueError(f"Expected a JSON object in {path}.")
+        raise TypeError(f"Expected a JSON object in {path}.")
     return data
 
 
@@ -64,7 +64,7 @@ def write_mcp_config(path: Path, config_dir_override: Path | None) -> None:
     config = read_json(path)
     servers = config.setdefault("mcpServers", {})
     if not isinstance(servers, dict):
-        raise ValueError(f"Expected mcpServers to be an object in {path}.")
+        raise TypeError(f"Expected mcpServers to be an object in {path}.")
     if servers.get(SERVER_NAME) == task_entry:
         return
     if SERVER_NAME in servers and servers[SERVER_NAME] != entry:
@@ -76,7 +76,7 @@ def write_mcp_config(path: Path, config_dir_override: Path | None) -> None:
 def saved_token(data: dict[str, Any], key: str) -> str:
     value = data.get(key, "")
     if not isinstance(value, str):
-        raise ValueError(f"The saved {key} must be a string. Check settings.json.")
+        raise TypeError(f"The saved {key} must be a string. Check settings.json.")
     return value
 
 
@@ -185,7 +185,7 @@ def main(argv: list[str] | None = None) -> int:
         if error.detail.code == "DESKTOP_AUTH_FAILED":
             print(f"Run '{COMMAND} setup' to update the saved token.", file=sys.stderr)
         return 1
-    except (ValueError, OSError) as error:
+    except (TypeError, ValueError, OSError) as error:
         print(f"{COMMAND}: {error}", file=sys.stderr)
         return 1
     except (EOFError, KeyboardInterrupt):

@@ -9,8 +9,22 @@ from pydantic import BaseModel, Field, ValidationError
 from . import __version__
 from .desktop import BridgeError
 from .models import (
-    CreateInput, FinishInput, FinishResult, Identifier, Notes, PauseResult, Project, Search, StartInput,
-    StartResult, Status, Summary, Task, TaskPage, Title, UpdateInput,
+    CreateInput,
+    FinishInput,
+    FinishResult,
+    Identifier,
+    Notes,
+    PauseResult,
+    Project,
+    Search,
+    StartInput,
+    StartResult,
+    Status,
+    Summary,
+    Task,
+    TaskPage,
+    Title,
+    UpdateInput,
 )
 from .workflow import Workflow
 
@@ -87,7 +101,7 @@ def create_mcp(workflow: Callable[[], Workflow], *, task_only: bool = False) -> 
         version=__version__,
         log_level="WARNING",
     )
-    read_only = ToolAnnotations(readOnlyHint=True, openWorldHint=False)
+    read_only = ToolAnnotations(read_only_hint=True, open_world_hint=False)
 
     @server.prompt()
     def task_workflow() -> str:
