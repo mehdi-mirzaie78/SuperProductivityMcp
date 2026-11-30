@@ -1,0 +1,24 @@
+[project]
+name = "super-productivity-mcp"
+version = "0.3.0"
+description = "A local FastAPI and MCP bridge for Super Productivity work sessions"
+requires-python = ">=3.11"
+dependencies = [
+    "fastapi>=0.121,<1",
+    "filelock>=3.20,<4",
+    "httpx>=0.28,<1",
+    "mcp>=2.3,<3",
+    "platformdirs>=4.4,<5",
+    "pydantic>=2.10,<3",
+    "uvicorn>=0.34,<1",
+]
+
+[project.scripts]
+super-productivity-mcp = "sp_bridge.cli:main"
+
+[build-system]
+requires = ["hatchling>=1.27,<2"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["sp_bridge"]

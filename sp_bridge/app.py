@@ -1,0 +1,147 @@
+from contextlib import asynccontextmanager
+from dataclasses import dataclass, field
+import os
+from pathlib import Path
+import re
+from secrets import compare_digest
+from typing import Annotated
+
+from fastapi import APIRouter, Depends, FastAPI, Query, Request
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import JSONResponse
+from fastapi.security import HTTPBearer
+import httpx
+from starlette.middleware.trustedhost import TrustedHostMiddleware
+
+from . import __version__
+from .agent import create_mcp
+from .desktop import BridgeError, desktop_session
+from .models import (
+    CreateInput, ErrorResponse, FinishInput, FinishResult, Identifier, PauseInput, PauseResult, Project,
+    Search, StartInput, StartResult, Status, Task, TaskPage, UpdateInput,
+)
+from .workflow import CreationJournal, Workflow
+
+
+@dataclass(frozen=True)
+class Settings:
+    desktop_token: str = field(repr=False)
+    bridge_token: str = field(repr=False)
+    journal_path: Path = Path(".bridge-state/creations.sqlite3")
+
+    @classmethod
+    def from_environment(cls) -> "Settings":
+        return cls(os.environ.get("SP_API_TOKEN", ""), os.environ.get("SP_BRIDGE_TOKEN", ""))
+
+    def __post_init__(self) -> None:
+        if not self.desktop_token or not self.desktop_token.isascii() or not self.desktop_token.isprintable():
+            raise ValueError("Set SP_API_TOKEN to the access token from Super Productivity's local REST API.")
+        if not re.fullmatch(r"[A-Za-z0-9._~-]{24,256}", self.bridge_token):
+            raise ValueError("Set SP_BRIDGE_TOKEN to a random URL-safe token of at least 24 characters.")
+        if self.desktop_token == self.bridge_token:
+            raise ValueError("SP_BRIDGE_TOKEN must differ from SP_API_TOKEN.")
+
+
+def error_response(error: BridgeError) -> JSONResponse:
+    body = ErrorResponse(error=error.detail).model_dump(exclude_none=True)
+    return JSONResponse(body, status_code=error.status)
+
+
+def create_app(
+    settings: Settings | None = None, *, desktop_transport: httpx.AsyncBaseTransport | None = None,
+) -> FastAPI:
+    settings = settings or Settings.from_environment()
+
+    def workflow() -> Workflow:
+        return app.state.workflow
+
+    mcp = create_mcp(workflow)
+    mcp_app = mcp.streamable_http_app(stateless_http=True, json_response=True, max_request_body_size=65536)
+
+    @asynccontextmanager
+    async def lifespan(app: FastAPI):
+        journal = CreationJournal(settings.journal_path)
+        async with desktop_session(settings.desktop_token, transport=desktop_transport) as desktop, mcp.session_manager.run():
+            app.state.workflow = Workflow(desktop, journal)
+            yield
+
+    app = FastAPI(
+        title="Super Productivity Work Sessions", version=__version__, lifespan=lifespan,
+        docs_url=None, redoc_url=None,
+    )
+    app.add_middleware(TrustedHostMiddleware, allowed_hosts=["127.0.0.1", "localhost"])
+    token = settings.bridge_token.encode("ascii")
+
+    @app.middleware("http")
+    async def protect_local_api(request: Request, call_next):
+        if "origin" in request.headers:
+            return error_response(BridgeError(403, "BROWSER_ORIGIN_BLOCKED", "Use a local API or MCP client."))
+        public = request.method == "GET" and request.url.path in {"/health", "/openapi.json"}
+        if not public:
+            scheme, _, credential = request.headers.get("authorization", "").partition(" ")
+            if scheme.lower() != "bearer" or not compare_digest(credential.encode("utf-8"), token):
+                response = error_response(BridgeError(401, "BRIDGE_AUTH_REQUIRED", "Supply the bridge bearer token."))
+                response.headers["WWW-Authenticate"] = "Bearer"
+                return response
+        return await call_next(request)
+
+    @app.exception_handler(BridgeError)
+    async def handle_bridge_error(request: Request, error: BridgeError) -> JSONResponse:
+        return error_response(error)
+
+    @app.exception_handler(RequestValidationError)
+    async def handle_bad_input(request: Request, error: RequestValidationError) -> JSONResponse:
+        return error_response(BridgeError(422, "INVALID_INPUT", error.errors()[0]["msg"]))
+
+    @app.get("/health")
+    async def health() -> dict[str, str]:
+        return {"status": "ok"}
+
+    api = APIRouter(
+        dependencies=[Depends(HTTPBearer(auto_error=False))],
+        responses={status: {"model": ErrorResponse} for status in (401, 403, 404, 409, 422, 502, 503, 504)},
+    )
+
+    @api.get("/status")
+    async def get_status() -> Status:
+        return await workflow().desktop.status()
+
+    @api.get("/projects")
+    async def list_projects() -> list[Project]:
+        return await workflow().desktop.projects()
+
+    @api.get("/tasks")
+    async def list_tasks(
+        query: Search | None = None, project_id: Identifier | None = None,
+        include_done: bool = False, limit: Annotated[int, Query(ge=1, le=100)] = 20,
+        offset: Annotated[int, Query(ge=0)] = 0,
+    ) -> TaskPage:
+        return await workflow().list_tasks(query, project_id, include_done, limit, offset)
+
+    @api.post("/tasks")
+    async def create_task(command: CreateInput) -> Task:
+        return await workflow().create_task(command)
+
+    @api.get("/tasks/{task_id}")
+    async def get_task(task_id: Identifier) -> Task:
+        return await workflow().desktop.task(task_id)
+
+    @api.patch("/tasks/{task_id}")
+    async def update_task(task_id: Identifier, command: UpdateInput) -> Task:
+        return await workflow().update_task(task_id, command)
+
+    @api.post("/work/start")
+    async def start_work(command: StartInput) -> StartResult:
+        return await workflow().start_work(command)
+
+    @api.post("/work/pause")
+    async def pause_work(command: PauseInput) -> PauseResult:
+        return await workflow().pause_work(command.task_id)
+
+    @api.post("/work/finish")
+    async def finish_work(command: FinishInput) -> FinishResult:
+        return await workflow().finish_work(command)
+
+    app.include_router(api)
+    app.mount("/", mcp_app)
+    return app

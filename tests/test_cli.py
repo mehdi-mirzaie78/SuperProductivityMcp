@@ -1,0 +1,135 @@
+from contextlib import redirect_stderr, redirect_stdout
+from io import StringIO
+import json
+import os
+from pathlib import Path
+import sys
+from tempfile import TemporaryDirectory
+from unittest import IsolatedAsyncioTestCase, TestCase
+from unittest.mock import AsyncMock, Mock, patch
+
+from mcp.client import ClientSession
+from mcp.client.stdio import StdioServerParameters, stdio_client
+
+from sp_bridge import cli
+from sp_bridge.desktop import BridgeError
+
+
+class CliTest(TestCase):
+    def setUp(self):
+        temporary = TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.config_dir = Path(temporary.name) / "settings dir"
+        self.settings_path = self.config_dir / "settings.json"
+        variables = patch.dict(os.environ, {"SP_BRIDGE_CONFIG_DIR": str(self.config_dir)}, clear=True)
+        self.addCleanup(variables.stop)
+        variables.start()
+
+    def run_cli(self, *args, interactive=False):
+        stdout, stderr = StringIO(), StringIO()
+        with redirect_stdout(stdout), redirect_stderr(stderr), patch.object(sys.stdin, "isatty", return_value=interactive):
+            result = cli.main(list(args))
+        return result, stdout.getvalue(), stderr.getvalue()
+
+    def test_first_run_prompts_and_reuses_saved_credentials(self):
+        with (
+            patch.object(cli, "getpass", return_value="fake-desktop-token") as hidden_prompt,
+            patch("builtins.input", return_value=""),
+            patch.object(cli, "check_connection", new_callable=AsyncMock) as check,
+            patch.object(cli.uvicorn, "run") as server,
+        ):
+            status, output, _ = self.run_cli(interactive=True)
+            self.assertEqual(status, 0)
+            self.assertIn("Starting HTTP MCP at http://127.0.0.1:8765/mcp", output)
+            self.assertNotIn("fake-desktop-token", output)
+            hidden_prompt.assert_called_once()
+            server.assert_called_once()
+            saved = json.loads(self.settings_path.read_text())
+            self.assertEqual(saved["desktop_token"], "fake-desktop-token")
+            self.assertGreaterEqual(len(saved["bridge_token"]), 24)
+
+            status, _, _ = self.run_cli("check")
+            self.assertEqual(status, 0)
+            self.assertEqual(check.await_args.args[0].desktop_token, saved["desktop_token"])
+            self.assertEqual(check.await_args.args[0].journal_path, self.config_dir / "creations.sqlite3")
+            hidden_prompt.assert_called_once()
+
+    def test_environment_overrides_saved_auth_without_rewriting_it_on_check(self):
+        cli.write_json(self.settings_path, {
+            "desktop_token": "old-token", "bridge_token": "fake-bridge-token-0123456789",
+        })
+        original = self.settings_path.read_bytes()
+        os.environ["SP_API_TOKEN"] = "new-token"
+        with patch.object(cli, "check_connection", new_callable=AsyncMock) as check:
+            self.assertEqual(self.run_cli("check")[0], 0)
+        self.assertEqual(check.await_args.args[0].desktop_token, "new-token")
+        self.assertEqual(self.settings_path.read_bytes(), original)
+
+    def test_rejected_credentials_are_not_saved(self):
+        failure = BridgeError(502, "DESKTOP_AUTH_FAILED", "Check SP_API_TOKEN.")
+        with (
+            patch.object(cli, "getpass", return_value="bad-token"),
+            patch.object(cli, "check_connection", side_effect=failure),
+        ):
+            result, _, stderr = self.run_cli("setup", interactive=True)
+        self.assertEqual(result, 1)
+        self.assertIn("setup", stderr)
+        self.assertFalse(self.settings_path.exists())
+
+    def test_setup_merges_json_and_leaves_existing_entry_conflicts_alone(self):
+        path = self.config_dir.parent / "mcp.json"
+        cli.write_json(path, {"mcpServers": {"other": {"command": "other"}}, "hostOption": True})
+        os.environ["SP_API_TOKEN"] = "fake-desktop-token"
+        with patch.object(cli, "check_connection", new_callable=AsyncMock):
+            self.assertEqual(self.run_cli("setup", "--mcp-json", str(path))[0], 0)
+            self.assertEqual(self.run_cli("setup", "--mcp-json", str(path))[0], 0)
+        result = json.loads(path.read_text())
+        self.assertEqual(result["mcpServers"]["other"], {"command": "other"})
+        self.assertTrue(result["hostOption"])
+        self.assertEqual(result["mcpServers"][cli.SERVER_NAME]["args"][-2:], ["stdio", "--task-only"])
+        self.assertEqual(result["mcpServers"][cli.SERVER_NAME]["env"], {"SP_BRIDGE_CONFIG_DIR": str(self.config_dir)})
+        self.assertNotIn("fake-desktop-token", path.read_text())
+        self.assertNotIn(json.loads(self.settings_path.read_text())["bridge_token"], path.read_text())
+
+        result["mcpServers"][cli.SERVER_NAME] = {"url": "http://127.0.0.1:9999/mcp"}
+        cli.write_json(path, result)
+        with patch.object(cli, "check_connection", new_callable=AsyncMock):
+            self.assertEqual(self.run_cli("setup", "--mcp-json", str(path))[0], 1)
+        self.assertEqual(json.loads(path.read_text()), result)
+
+    def test_stdio_requires_setup_on_stderr_when_credentials_are_absent(self):
+        with patch.object(cli, "getpass", new_callable=Mock) as prompt:
+            status, stdout, stderr = self.run_cli("stdio", interactive=True)
+        self.assertEqual(status, 1)
+        self.assertEqual(stdout, "")
+        self.assertIn("super-productivity-mcp setup", stderr)
+        prompt.assert_not_called()
+
+
+class InstalledStdioTest(IsolatedAsyncioTestCase):
+    async def test_mcp_client_launches_from_outside_project(self):
+        with TemporaryDirectory() as directory:
+            directory = Path(directory)
+            config_dir = directory / "isolated config"
+            cli.write_json(config_dir / "settings.json", {"desktop_token": "fake-desktop-token"})
+            params = StdioServerParameters(
+                command=sys.executable, args=["-m", "sp_bridge.cli", "stdio", "--task-only"], cwd=str(directory),
+                env={"SP_BRIDGE_CONFIG_DIR": str(config_dir), "SP_API_TOKEN": "", "SP_BRIDGE_TOKEN": ""},
+            )
+            async with stdio_client(params) as (read, write):
+                async with ClientSession(read, write, read_timeout_seconds=8) as session:
+                    initialized = await session.initialize()
+                    self.assertIn("write task titles and checklist items in Persian", initialized.instructions)
+                    self.assertIn("Keep technical terms and acronyms in English", initialized.instructions)
+                    tools = await session.list_tools()
+                    self.assertEqual({tool.name for tool in tools.tools}, {
+                        "get_status", "list_tasks", "list_projects", "get_task", "create_task", "update_task",
+                    })
+                    create_task = next(tool for tool in tools.tools if tool.name == "create_task")
+                    self.assertIn("notes", create_task.input_schema["required"])
+                    self.assertIn("technical terms in English", create_task.description)
+                    invalid = await session.call_tool("create_task", {
+                        "title": "Checklist test", "notes": "A paragraph", "request_id": "invalid-checklist",
+                    })
+                    self.assertTrue(invalid.is_error)
+                    self.assertIn("Markdown checklist", invalid.content[0].text)

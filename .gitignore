@@ -1,0 +1,7 @@
+/.env
+/.venv/
+/.uv-cache/
+/.test-deps/
+/.bridge-state/
+__pycache__/
+*.py[cod]

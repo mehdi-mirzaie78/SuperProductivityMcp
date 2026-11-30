@@ -1,0 +1,58 @@
+# Design
+
+## Integration research
+
+| Option | Fit |
+| --- | --- |
+| [SuperSync hosted MCP](https://super-productivity.com/docs/reference/api/#agent-task-capture-mcp) | Captures new Inbox tasks over cloud MCP. Full task edits and timer control require a different integration. |
+| [Official desktop MCP](https://super-productivity.com/docs/reference/api/#assistant-access-mcp) | Supports active task reads and Inbox creation, with separate permissions for notes. |
+| [SP Local Go Bridge](https://github.com/CameronBrooks11/super-productivity-local-gobridge) | Ready-made individual task and timer operations backed by the desktop REST API. An agent can compose these today. The Python bridge adds explicit start and finish workflows and a shared REST API. |
+| [Amorem MCP](https://github.com/Amorem/super-productivity-mcp) | Provides explicit task selection, planning, timers and completion over desktop REST. Its documented tools lack a general title-and-notes update. |
+| [PirAhmedShah MCP](https://github.com/PirAhmedShah/Super-Productivity-MCP) | Offers editing and timer control through a separate desktop plugin. The official desktop REST API already provides the underlying operations this project needs. |
+
+The reference target is the authenticated Super Productivity Desktop v20.2 API. The desktop app uses its configured sync provider to publish task and recorded-time changes back to browser and other clients. Timer presence depends on SuperSync and its current state. The bridge uses desktop timer endpoints even when the user primarily views tasks in the browser. [Desktop API reference](https://super-productivity.com/docs/reference/api/#3-local-rest-api) · [Web versus desktop](https://super-productivity.com/docs/reference/web-app-vs-desktop/) · [v20.2.0 task routes](https://github.com/super-productivity/super-productivity/blob/v20.2.0/src/app/features/tasks/local-rest-api-task-routes.service.ts)
+
+## Contract
+
+FastAPI and the MCP Python SDK share one workflow service in a single local process. FastAPI generates the OpenAPI document. MCP tool descriptions and the `work_session` prompt guide the assistant through capturing context and drafting the final entry.
+
+| FastAPI | MCP tool | Purpose |
+| --- | --- | --- |
+| `GET /health` | | Bridge liveness |
+| `GET /status` | `get_status` | Current local task and remote tracking presence |
+| `GET /projects` | `list_projects` | Find an active project ID |
+| `GET /tasks` | `list_tasks` | Search active tasks, optional project and completed filters |
+| `GET /tasks/{task_id}` | `get_task` | Read title, notes and duration for a selected task |
+| `PATCH /tasks/{task_id}` | `update_task` | Set title, notes or both |
+| `POST /work/start` | `start_work` | Start an existing task or create and start one |
+| `POST /work/pause` | `pause_work` | Stop the timer for the selected task |
+| `POST /work/finish` | `finish_work` | Stop this task if running, append summary and save |
+
+The desktop adapter uses `GET /status`, `GET /projects`, `GET /tasks`, `GET/PATCH /tasks/{id}`, `POST /tasks`, `POST /tasks/{id}/start` and `POST /task-control/stop`. It validates the upstream response envelope, forwards only supported fields, and projects the task data used by callers. Search results omit notes and use bounded pagination. The bridge uses `isIgnoreShortSyntax: true` for title writes. The `/health` endpoint is a local liveness check. Use `/status` to check desktop connectivity and credentials.
+
+## State and recovery
+
+- Serialize bridge mutations in one process. A start checks desktop and remote tracking again after creating a task, then confirms the selected ID in desktop status after starting its timer. Starting a task with unfinished subtasks requires a concrete subtask ID or a task without subtasks because the desktop app can redirect tracking from a parent to a child. Desktop UI changes or cross-device updates can still race the read and write because upstream provides no atomic compare-and-set timer operation.
+- For a newly created task, store its request ID and payload fingerprint in SQLite before sending the upstream POST. Record the returned task ID before starting the timer. After confirmed start, record that milestone as well. A retry before that milestone can recover the ID and start the same task when tracking is idle. A retry after the milestone returns the task and its current timer state. A pending creation with an unknown outcome requires locating the task in Super Productivity before proceeding. The database retains request IDs, hashes, task IDs and whether start was confirmed.
+- Finish validates the task, checks tracking, conditionally stops the local timer, and then patches the title, notes and optional completion state. A same-summary retry finds the existing paragraph-delimited summary and avoids adding a duplicate. A finish with `mark_done: false` preserves the existing done state. If the patch fails, the timer stays stopped and recovery uses the same task ID. Confirm timer state before reporting success.
+- The bridge binds to `127.0.0.1` in the documented setup. REST and MCP share a required bearer token, except liveness, and block browser-origin requests. Upstream tokens are read via environment variables. Configure the API client for the loopback desktop port and use one Uvicorn worker.
+
+## Verification
+
+Use a stateful HTTP simulation of the documented desktop responses for normal work sessions, conflicts, upstream errors and partial writes. Exercise FastAPI requests and an SDK MCP client against the application. Validate a single real task and its browser sync only when a synced desktop profile is available.
+
+## Installed command and assistant discovery
+
+The package installs a console script named `super-productivity-mcp`. With no arguments it checks the desktop connection and serves existing FastAPI and MCP HTTP endpoints. `setup` verifies and saves the desktop REST token and creates a bridge token. It optionally merges a stdio entry into an MCP client's JSON configuration. `check` performs the same authenticated read without changing tasks. `stdio` loads the configuration and runs the existing MCP catalog with stdout reserved for the protocol. The CLI uses the per-user application configuration directory for settings and the journal. `SP_API_TOKEN` and `SP_BRIDGE_TOKEN` override saved values. Native SuperSync sign-in and sync settings stay in Super Productivity Desktop.
+
+The generated JSON stores the installed command path and `stdio` argument. Each local agent can launch a process on demand. A lock file next to the journal serializes mutations across processes. The existing in-process lock also serializes concurrent requests sharing one service instance.
+
+## Task creation without tracking
+
+`create_task` and `POST /tasks` share the same desktop `POST /tasks` adapter and journal as `start_work`. The new request fingerprint includes the operation and notes, with the original `start_work` fingerprint kept for persisted retries. Creating or editing a task uses task endpoints and never requests a timer change. Literal titles keep markers such as issue numbers visible in the title. The `task_workflow` prompt asks the agent to search, retrieve and preserve existing details when polishing a task.
+
+`stdio --task-only` exposes six tools for reading status, listing projects and tasks, reading a task, creating a task and editing its title or notes. Generated MCP config and the Codex and Hermes Agent registrations use that option. The normal stdio and HTTP catalogs continue to expose explicit timer operations alongside task tools. Hermes uses the installed executable's absolute path and reads the same per-user bridge settings. [Hermes MCP documentation](https://hermes-agent.nousresearch.com/docs/user-guide/features/mcp)
+
+## Checklist descriptions
+
+The shared input models enforce the checklist for new tasks and edits to notes on both REST and MCP. They validate the text before calling the workflow and pass valid checklist text through intact. Task response models accept legacy free-form notes, so an agent can read them before rewriting the description. MCP instructions and tool descriptions direct clients to write Persian titles and actionable checklist items, keep technical terms in English, and preserve literal identifiers, checked state, and links. The task notes editor renders the checklist as toggleable items. [Super Productivity task notes](https://super-productivity.com/docs/explanation/task-notes/)
