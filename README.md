@@ -1,114 +1,125 @@
-# Super Productivity Work Sessions
+# Super Productivity MCP
 
-Give your assistant a short brief to create an open Super Productivity task with a clear title and Markdown checklist. You can also ask it to find and polish an existing task, add a child task, mark it done, or reopen it.
+Connect a local AI assistant to Super Productivity Desktop. Give it a short brief to draft a task, polish a title and notes, create a subtask, or organize existing work. Creating a task preserves the current timer state. The bridge also supports planning, manual time logging, archive and restore, and recurring tasks.
 
-## Install the command
+## Quick start on Windows
 
-From a checkout, install with Python 3.11 or later and `uv`. Open a new terminal after updating PATH. [uv tool installation](https://docs.astral.sh/uv/guides/tools/)
+Install **Super Productivity Desktop** and **uv**, then use PowerShell on the same computer. Your assistant launches the bridge, which connects to Desktop’s local REST API. This project is tested with Desktop v20.2.0 and requires Python 3.11 or later. SuperSync is optional and lets you see your Desktop changes in the browser. [Desktop downloads](https://github.com/super-productivity/super-productivity/releases) · [Install uv](https://docs.astral.sh/uv/getting-started/installation/)
+
+### 1. Install the command
+
+Download or clone this repository to a folder you can keep. Open PowerShell in that folder, where `pyproject.toml` is located. Run the following commands.
 
 ```powershell
 uv tool install --editable .
 uv tool update-shell
 ```
 
-After installation, run `super-productivity-mcp` from any directory. On the first interactive run it asks for the desktop REST token, verifies the connection, and offers to write an MCP client config. It then starts FastAPI and Streamable HTTP MCP at `http://127.0.0.1:8765/mcp`. Use `super-productivity-mcp setup` to save or replace credentials without serving HTTP, and `super-productivity-mcp check` to check the desktop connection.
+Open a **new PowerShell window**, then run `super-productivity-mcp --version` to confirm the command is available. You can now use it from any folder. The editable install loads the bridge from this checkout, so keep the folder in place. [uv tool installation](https://docs.astral.sh/uv/guides/tools/)
 
-On Windows, the CLI keeps `settings.json` and its creation journal in `%LOCALAPPDATA%\super-productivity-mcp`. `SP_API_TOKEN` and `SP_BRIDGE_TOKEN` override the saved desktop and bridge tokens. For direct HTTP clients, use the generated bridge token from `settings.json` as `Authorization: Bearer <token>`. Keep that file private. Local stdio clients can launch the command without copying either token into their own configuration.
+### 2. Connect Desktop
 
-## Connect an assistant
+1. Open Super Productivity Desktop and leave it running. Go to **Settings → Misc**, enable **Local REST API**, and copy the access token shown for that switch. [Desktop REST API settings](https://super-productivity.com/docs/reference/api/#3-local-rest-api)
+2. Run `super-productivity-mcp setup`. Paste the token into the hidden prompt and press Enter. At **MCP client config path**, press Enter to continue to the client-specific steps below.
+3. Run `super-productivity-mcp check`. You should see `Connected to Super Productivity Desktop.` This check reads status. Setup saves the credentials for future MCP launches.
 
-For Codex CLI, save the desktop token with `super-productivity-mcp setup`, then register the local stdio command. Open a new chat after adding it. The agent starts the MCP process as needed. [Codex MCP configuration](https://developers.openai.com/codex/mcp)
+### 3. Connect one assistant
+
+These examples use **stdio**, so the assistant launches the local bridge on demand. `--task-only` exposes task tools and individual timer controls, subject to the active profile. The separate HTTP server is optional.
+
+#### Codex
+
+With the Codex CLI installed, run these commands and start a new Codex session. `codex mcp list` should show `super-productivity-work`. [Codex MCP setup](https://developers.openai.com/codex/mcp)
 
 ```powershell
-codex mcp add super-productivity-work -- super-productivity-mcp stdio --task-only
+$spCommand = (Get-Command super-productivity-mcp -CommandType Application).Source
+codex mcp add super-productivity-work -- $spCommand stdio --task-only
+codex mcp list
 ```
 
-For local Hermes Agent, register the same tool set with the installed executable path. In an existing Hermes chat, run `/reload mcp` to pick up the change. [Hermes Agent MCP guide](https://hermes-agent.nousresearch.com/docs/user-guide/features/mcp)
+#### Hermes Agent
+
+With the local Hermes CLI installed, run these commands. The test should report a connection and list the tools available to your profile. [Hermes MCP setup](https://hermes-agent.nousresearch.com/docs/user-guide/features/mcp)
 
 ```powershell
-$spCommand = (Get-Command super-productivity-mcp).Source
+$spCommand = (Get-Command super-productivity-mcp -CommandType Application).Source
 hermes mcp add super-productivity-work --command $spCommand --args stdio --task-only
 hermes mcp test super-productivity-work
 ```
 
-When the bridge is installed in editable mode, a fresh MCP connection loads code from this checkout. After updating it, open a new local Codex chat or run `/reload-mcp` in Hermes.
+#### Other local MCP clients
 
-For a local client that reads an `mcpServers` JSON object, pass the path it expects. The command adds the server entry and preserves other entries. It includes the executable path and arguments so the client can launch the command from any directory.
+If your client accepts an `mcpServers` JSON object, substitute the configuration path your client expects. If prompted for a token again, press Enter to keep the saved one. The generated entry includes the launch command and arguments and contains no tokens.
 
 ```powershell
 super-productivity-mcp setup --mcp-json .\mcp.json
 ```
 
-Try these messages in either assistant.
+The command preserves other entries in the file and reports a conflict if the server name belongs to a different configuration. Reopen or reconnect the client so it reads the entry.
 
-- “Create a Super Productivity task in Work. Investigate why invoice retries create duplicates. Include steps to reproduce it and verify the fix.”
-- “Find my duplicate-invoice task and polish its title and description. Keep the existing links and checklist state.”
-- “Find the tax export task in Work and add this to its description. Confirm the Canadian export includes GST and HST.”
-- “Create a child task under my SSO integration task to test Session expiration.”
-- “Mark my tax export task done” or “Reopen my tax export task.”
-- “Start the timer for Phase 7” or “Stop the timer for Phase 7.”
+### 4. Verify with a test task
 
-For a named task, the assistant searches first, asks you to select a match when needed, and reads the selected task before editing it. A new top-level task goes to the requested project, the selected profile's default project, or the Inbox in that order. [Task workflow prompt](sp_bridge/agent.py)
+1. Ask your assistant “Use Super Productivity to list my projects.” This verifies that the assistant can call the MCP and read Desktop data.
+2. Ask “Create an open Inbox task for an MCP setup check. Draft two checklist items and keep the current timer state.”
+3. Open the test task in Desktop and verify its title and notes. If Desktop and Chrome use the same SuperSync account, wait for sync and check that the same task appears in Chrome with zero tracked time. [Set up SuperSync](https://super-productivity.com/docs/tutorials/configure-data-synchronization/)
 
-To create a child, pass `parent_task_id` to `create_task` in place of `project_id`. The result includes the child's `id`, `parent_id`, and inherited `project_id`. Use `get_task` on the parent to see the child in `subtask_ids`. To mark a task done or reopen it, use `set_task_done` with `is_done: true` or `is_done: false`. An already running timer continues, as it does with the app's Done button. [Super Productivity task API](https://super-productivity.com/docs/reference/api/#task-endpoints) · [Time tracking on completion](https://super-productivity.com/docs/explanation/how-time-is-logged/#marking-tasks-complete)
+## Troubleshooting
 
-Use `start_timer(task_id)` and `stop_timer(task_id)` for an existing task. Both return the same status fields as `get_status`. A repeat start returns the current status, and another task's local or reported SuperSync timer blocks startup. To stop a timer running on another device, use Super Productivity's live-tracking indicator. [Desktop task control](https://super-productivity.com/docs/reference/api/#task-control-endpoints) · [SuperSync tracking presence](https://super-productivity.com/docs/reference/sync-integration-comparison/)
+| What you see | What to check |
+| --- | --- |
+| PowerShell can’t find `super-productivity-mcp` | Run `uv tool update-shell` and open a new PowerShell window. Check with `Get-Command super-productivity-mcp`. |
+| PowerShell can’t find `codex` or `hermes` | Install that assistant’s CLI and confirm its command works in PowerShell before registering the MCP. |
+| `check` can’t connect to Desktop | Keep Desktop running with **Local REST API** enabled. If you regenerated the token in Desktop, rerun `super-productivity-mcp setup` with the new token. |
+| The assistant has an older tool list after a code or profile change | Reconnect the MCP. Start a fresh Codex CLI session or run `/reload-mcp` in a standalone Hermes CLI session. In Hermes Desktop, turn `super-productivity-work` off and back on in **Connectors** to replace the running process. |
+| A tool such as `archive_task` is missing | Run `super-productivity-mcp profile show`, check the enabled capabilities, and reconnect after editing the profile. |
 
-## Profiles
+## Profiles and local files
 
-Existing installations with saved settings or a creation journal automatically select `persian-checklist` on first launch after upgrading. This preset drafts Persian titles and one Markdown checkbox per item, with technical terms such as `SSO`, `API`, and `Session` kept in English. Fresh installations use the language of the brief and accept Markdown notes. To select the compatibility preset on an installation without saved state, run `super-productivity-mcp profile use persian-checklist`. [Bundled Persian checklist preset](sp_bridge/presets/persian-checklist.json)
+A fresh installation uses the `default` profile. It drafts in the language of the brief, accepts Markdown notes, and enables task editing, timers, and planning writes. The bundled `persian-checklist` profile drafts Persian titles and checkbox descriptions with English technical terms. Older installations with saved settings or a creation journal use that preset on their first profile-enabled launch. [Bundled Persian checklist preset](sp_bridge/presets/persian-checklist.json)
 
 ```powershell
 super-productivity-mcp profile list
 super-productivity-mcp profile show
-super-productivity-mcp profile edit persian-checklist --enable planning_write
-super-productivity-mcp profile export persian-checklist my-preset.json
-super-productivity-mcp profile import my-preset.json --replace
+super-productivity-mcp profile use persian-checklist
 ```
 
-Preferences and the default selection live in `profiles.sqlite3` alongside the bridge settings. Exports contain profile preferences and any configured drafting example. Project IDs are omitted by default and can be included with `--include-project-id`. For a separate profile, change the exported JSON's `name` before importing it, then use `profile use NAME`. Either `serve` or `stdio` can override that selection with `--profile NAME`. Reconnect the MCP client or restart the HTTP bridge after editing or switching profiles.
-
-On migrated profiles, planning reads are available immediately. Enable `planning_write` to let the agent edit planning fields. To create a read-only profile, import a preset with an empty `enabled_capabilities` list.
-
-## Planning tasks
-
-Ask the agent “Which tasks are planned for Today?” or “Find completed tasks tagged Focus in the archive.” The MCP can use `list_tags` to resolve a tag, then call `list_tasks` with a tag or `today_only` and optionally `source: "archived"` or `source: "all"`. Use `get_status.today_str` for Desktop's logical date. [Desktop's task and Today filters](https://super-productivity.com/docs/reference/api/#task-endpoints)
-
-With planning writes enabled, ask the agent to schedule a task, set a separate deadline or estimate, update tags, or move the task to a project. Use `YYYY-MM-DD` for days and Unix milliseconds for times and estimates. Omitted fields follow existing Desktop behavior. For MCP date clears, list the fields in `clear_fields`, such as `["deadline_day", "deadline_at_ms"]`. REST clients can send explicit `null` for those fields. Use an empty tag list to clear tags and zero to clear the estimate. Tag lists replace the current set. Parent project moves include their children, and recurring moves require `allow_series_move: true` because they affect the whole series. [Desktop's task update behavior](https://super-productivity.com/docs/reference/api/#task-endpoints)
-
-## Archive, time logging, and recurrence
-
-Enable the capabilities you want on your profile, then reconnect the MCP client. For the Persian checklist profile, the following command enables all three.
+Use `profile use default` to switch back. To enable additional capabilities, edit your selected profile by name. Replace `default` below if you’ve selected another profile. The Persian preset starts with task editing and timers, so enable `planning_write` on it if you want to change planning fields.
 
 ```powershell
-super-productivity-mcp profile edit persian-checklist --enable archive --enable manual_time --enable recurrence
+super-productivity-mcp profile edit default --enable archive --enable manual_time --enable recurrence
 ```
 
-- **Archive and restore.** Ask “Archive my completed export task and its subtasks” or “Restore the export task from the archive.” `archive_task` and `restore_task` take a top-level task ID and return the verified state and child IDs. Before an archive write, the bridge returns `LOCAL_TIMER_ACTIVE` if Desktop reports a local timer. Retry after tracking ends. Restore remains available during tracking. A task restored into an archived project remains hidden from active search. Restore the project in Desktop to make it visible. [Desktop task archive API](https://super-productivity.com/docs/reference/api/#task-endpoints)
-- **Manual time.** Ask “Add 25 minutes to the export task for November 30” or “Set the recorded time that day to 45 minutes.” Use `get_day_time` to check a `YYYY-MM-DD` bucket, `log_time` to add milliseconds with a fresh request ID, and `set_day_time` to replace the total or clear it with zero. Desktop allows up to 24 hours per day and totals parent tasks from their children. The native timer can keep running. If an add times out, read that day before correcting it and reuse the same request ID for a retry. [Desktop time logging API](https://super-productivity.com/docs/reference/api/#task-endpoints)
-- **Recurrence.** Ask “Repeat this task every second week on Tuesday and Thursday.” Give `create_repeat_rule` the task ID, a request ID, and a schedule with `quick_setting: "CUSTOM"`, `repeat_cycle: "WEEKLY"`, `repeat_every: 2`, and `weekdays: ["tuesday", "thursday"]`. Use `list_repeat_rules` to find the rule. Pass `changes: {"is_paused": true}` to pause or `changes: {"is_paused": false}` to resume. `end_repeat_rule` stops future copies and preserves existing tasks. If create times out, check the task's `repeat_config_id` and the rule list before retrying. If Desktop reports that recurrence is unavailable, update Desktop. [Desktop repeat configurations API](https://super-productivity.com/docs/reference/api/#repeat-config-endpoints)
+Reconnect the MCP or restart the HTTP bridge after editing or switching profiles. Use `stdio --profile NAME` or `serve --profile NAME` to select a profile for one process. To share or back up a profile, use `profile export NAME my-preset.json`. Give the exported profile a different `name` before importing it with `profile import my-preset.json`. Use `--replace` if you intend to replace an existing profile, or `--include-project-id` on export to include its project ID. A profile with an empty `enabled_capabilities` list provides read-only task access.
 
-The same capabilities apply to the REST endpoints. Use `POST /tasks/{task_id}/archive` or `/restore`, `GET /tasks/{task_id}/time?day=YYYY-MM-DD` with `POST` to add or `PUT` to set time, and `/repeat-rules` to list or create rules. Use `PATCH` or `DELETE /repeat-rules/{rule_id}` to update or end a rule. [Bridge OpenAPI schema](http://127.0.0.1:8765/openapi.json)
+On Windows, these files live under `%LOCALAPPDATA%\super-productivity-mcp` by default. `SP_BRIDGE_CONFIG_DIR` can select another folder.
 
-## Test with your SuperSync account
+| File | Contents |
+| --- | --- |
+| `settings.json` | Desktop connection token and the bridge’s HTTP token. Keep this file private. |
+| `profiles.sqlite3` | Profiles, enabled capabilities, and the default profile selection. |
+| `creations.sqlite3` | Request IDs and receipts used to prevent duplicate writes on retries. |
 
-1. Open [Super Productivity Desktop](https://github.com/super-productivity/super-productivity/releases). The bridge targets the authenticated desktop API in v20.2.0. Under **Settings → Sync & Backup**, sign in to the same SuperSync account you use in the browser. Enter your existing encryption password if prompted. If Desktop asks which data to use, choose **Use my account’s tasks** to pull your current cloud tasks onto Desktop. Confirm an existing task appears in both apps. [Super Productivity sync setup](https://super-productivity.com/docs/tutorials/configure-data-synchronization/)
-2. In Desktop, open **Settings → Misc → Enable local REST API** and copy the displayed access token. Run `super-productivity-mcp setup` and paste that desktop token into the hidden prompt. Run `super-productivity-mcp check` and look for `Connected to Super Productivity Desktop.` [Local REST API settings](https://super-productivity.com/docs/reference/api/#3-local-rest-api)
-3. Connect your assistant using the steps above. Ask it to create an open task titled `SuperSync smoke test` with a short description. Ask it to find that task and polish its title and notes.
-4. After sync, open the task in the browser. Compare its title and notes with Desktop, and check that it remains open with zero tracked time. [Sync behavior by provider](https://super-productivity.com/docs/reference/sync-integration-comparison/)
+## Task workflows
 
-For HTTP users, `/health` checks the bridge process, authenticated `/status` checks the desktop connection, and `/openapi.json` describes the REST interface.
+- **Draft, edit, and complete tasks.** Ask “Find my duplicate-invoice task and polish its title and notes. Keep the checked items and links.” A new top-level task goes to the requested project, the profile’s default project, or Inbox in that order. To create a child, use `parent_task_id` and read the parent’s `subtask_ids` to verify the relationship. Use `set_task_done` with an explicit `is_done` value to mark a task done or reopen it. [Task workflow prompt](sp_bridge/agent.py) · [Desktop task API](https://super-productivity.com/docs/reference/api/#task-endpoints)
+- **Plan tasks.** Ask “Which tasks are planned for Today?” or “Find completed tasks tagged Focus in the archive.” Use `list_tags` to find tag IDs and `get_status.today_str` for Desktop’s logical date. Planning writes can set schedules, deadlines, estimates, tags, and projects. Use `YYYY-MM-DD` for days, Unix milliseconds for times, and milliseconds for estimates. For date clears use `clear_fields` in MCP or explicit `null` in REST. A tag list replaces the current set. An empty list clears tags. Zero clears an estimate. Parent project moves include their children. Recurring moves require `allow_series_move: true`. [Desktop planning fields](https://super-productivity.com/docs/reference/api/#task-endpoints)
+- **Track time with a timer.** Use `start_timer` or `stop_timer` for an existing task. Starting the same task again returns its status. Starting is blocked if another task is running or if SuperSync reports remote tracking without a task ID. Use Super Productivity’s live-tracking indicator for a timer running on another device. [Desktop task control](https://super-productivity.com/docs/reference/api/#task-control-endpoints) · [SuperSync tracking presence](https://super-productivity.com/docs/reference/sync-integration-comparison/)
+- **Archive and restore.** Ask “Archive my completed export task and its subtasks.” `archive_task` and `restore_task` return the verified state and child IDs. A local timer blocks new archive writes with `LOCAL_TIMER_ACTIVE`. Restore remains available during tracking. A task restored into an archived project stays hidden from active search until the project is restored. [Desktop archive API](https://super-productivity.com/docs/reference/api/#task-endpoints)
+- **Log time manually.** Ask “Add 25 minutes to the export task for November 30.” Use `get_day_time` to read a day’s total, `log_time` to add milliseconds with a request ID, and `set_day_time` to replace a day’s total or clear it with zero. Each task can hold up to 24 hours per day. Desktop totals parent tasks from their children, and the native timer can keep running. If an add times out, read the day before correcting it. [Desktop time logging API](https://super-productivity.com/docs/reference/api/#task-endpoints)
+- **Manage recurring tasks.** Ask “Repeat this task every second week on Tuesday and Thursday.” Use `create_repeat_rule` with the task ID, a request ID, and a schedule containing `quick_setting: "CUSTOM"`, `repeat_cycle: "WEEKLY"`, `repeat_every: 2`, and `weekdays: ["tuesday", "thursday"]`. Find rules with `list_repeat_rules` and pass `is_paused` in `update_repeat_rule` changes to pause or resume. `end_repeat_rule` preserves generated tasks. After an uncertain create, check the task’s `repeat_config_id` and the rule list. [Desktop repeat configurations API](https://super-productivity.com/docs/reference/api/#repeat-config-endpoints)
 
-Agents should use a fresh request ID for each task and reuse that ID with the original fields on retry. If the bridge reports `CREATE_OUTCOME_UNKNOWN`, search for the title and inspect the result before creating another task.
+Use a fresh request ID for every new task, additive time log, or repeat rule. Reuse that ID with the original fields on retry. If the bridge reports `CREATE_OUTCOME_UNKNOWN`, look up the title and verify the outcome before creating another task.
 
-## Existing integrations
+## Optional HTTP mode
 
-- SuperSync’s hosted MCP captures new Inbox tasks. The official desktop MCP additionally supports reading tasks and notes. For this workflow, task edits and timer control are available through the desktop REST API. [Super Productivity API reference](https://super-productivity.com/docs/reference/api/)
-- SP Local Go Bridge is a ready-made desktop alternative with individual task, notes, and timer operations. An assistant can compose those operations. This project provides `start_work` and `finish_work` as single calls and exposes the same operations through FastAPI. [SP Local Go Bridge](https://github.com/CameronBrooks11/super-productivity-local-gobridge)
+For a local HTTP MCP or REST client, start the server and leave it running.
 
-The MCP URL is for assistants running on the same machine. You can keep using the browser app to view synced tasks. Clients configured with `stdio --task-only` get task tools and direct timer control when their profile permits those operations. HTTP and plain `stdio` can also expose the combined work-session tools.
+```powershell
+super-productivity-mcp serve
+```
+
+Connect Streamable HTTP MCP to `http://127.0.0.1:8765/mcp`. Send `Authorization: Bearer <token>` using the `bridge_token` from `settings.json` or the value of `SP_BRIDGE_TOKEN` if set. `SP_API_TOKEN` overrides the Desktop token the bridge uses to connect to Super Productivity. `/health` checks the bridge process, authenticated `/status` checks the Desktop connection, and `/openapi.json` describes REST routes. Plain `stdio` and HTTP can also expose `start_work`, `pause_work`, and `finish_work` when the profile enables task writes and timers.
 
 ## Development
 
-- [Kiro requirements](.kiro/specs/work-session-mcp/requirements.md), [design](.kiro/specs/work-session-mcp/design.md), and [task list](.kiro/specs/work-session-mcp/tasks.md).
-- Run the integration suite with `uv run --locked python -m unittest discover -s tests -v`. It uses a fresh SQLite database and a simulated desktop API with fake credentials.
+See [AGENTS.md](AGENTS.md) for contributor guidance and the [Kiro spec](.kiro/specs/work-session-mcp/requirements.md) for the bridge’s behavior. Run the integration suite with `uv run --locked python -m unittest discover -s tests -v`. It uses fake credentials, a simulated Desktop API, and temporary SQLite state.
