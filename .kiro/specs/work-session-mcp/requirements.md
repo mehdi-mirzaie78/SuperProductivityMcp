@@ -110,3 +110,27 @@ As a user, I want the assistant to produce a useful work log from what I actuall
 ## 15. Read Focus Mode
 
 - **15.1** `get_focus_state` and authenticated `GET /focus` SHALL report the native Focus Mode, cycle, completion flag, and nullable timer. The timer SHALL include work or break, status, overtime, long break, and millisecond fields. The MCP tool SHALL be callable in task-only, full, and read-only profiles. Unsupported routes and malformed payloads SHALL produce distinct errors.
+
+## 16. Read project notes
+
+- **16.1** WHERE the `project_notes` capability is enabled, the bridge SHALL expose read-only `list_notes` for one required project ID and `get_note` for a required note ID. The response SHALL include the note's ID, content, optional project ID, and Today pin state.
+- **16.2** The bridge SHALL enforce the capability in MCP and REST, preserve the project filter, and distinguish a missing note from a Desktop version without the notes routes.
+
+## 17. Read habits and counters
+
+As a user, I want to inspect my counters and their history without changing their values.
+
+- **17.1** WHERE `simple_counters` is enabled, the bridge SHALL list counters and retrieve a counter by ID in MCP and REST. Reads SHALL include disabled counters and preserve each counter's ID, title, type, enabled state, and per-day values. Stopwatch values SHALL remain in milliseconds.
+- **17.2** The bridge SHALL hide these MCP tools when the capability is disabled and reject their REST calls. It SHALL distinguish a missing counter from an unsupported Desktop route and expose only read operations.
+
+## 18. Capture tasks into the Inbox
+
+As a user, I want an assistant to capture a task without giving it access to existing task data.
+
+- **18.1** WHERE the exclusive `capture_inbox` capability is selected, MCP SHALL expose only `create_task`. Authenticated REST SHALL expose only the matching task-create operation, in addition to bridge liveness and schema. The operation SHALL accept a title, optional notes, and a request ID and SHALL use the Inbox regardless of the profile's default project. Other profiles SHALL retain their existing behavior.
+- **18.2** WHEN capture is confirmed, the bridge SHALL return only `{"created": true}`. Repeating the same request with the same ID SHALL use the saved receipt without querying or creating a task. A changed request SHALL return a conflict. IF the outcome is uncertain, the bridge SHALL report uncertainty and hold the request ID to prevent duplicates.
+
+## 19. Keep task removal reversible
+
+- **19.1** The bridge SHALL keep archive and restore as its task removal workflow.
+- **19.2** Task creation and recurrence SHALL continue to use the separate `create_task` and `create_repeat_rule` operations.

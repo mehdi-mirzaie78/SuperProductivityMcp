@@ -22,6 +22,8 @@ FastAPI and the MCP Python SDK share one workflow service in a single local proc
 | `GET /status` | `get_status` | Current local task and remote tracking presence |
 | `GET /focus` | `get_focus_state` | Read-only Focus Mode and its optional interval timer |
 | `GET /projects` | `list_projects` | Find an active project ID |
+| `GET /notes` | `list_notes` | Read the notes for a supplied project ID |
+| `GET /notes/{note_id}` | `get_note` | Read one standalone note by ID |
 | `GET /tasks` | `list_tasks` | Search active tasks, optional project and completed filters |
 | `POST /tasks` | `create_task` | Create a task in a project or under a parent |
 | `GET /tasks/{task_id}` | `get_task` | Read title, notes, duration and an opt-in issue link for a selected task |
@@ -114,3 +116,19 @@ Build a non-editable installation from `uv.lock` and copy its virtual environmen
 ## Focus Mode
 
 Map Desktop's authenticated `GET /focus` response to typed snake_case fields. The read-only MCP tool and bridge REST route call the same adapter without a mutation lock. Preserve the null timer for a completed work interval, the done timer for a completed break, and zero remaining time for a running Flowtime timer. [Desktop Focus Mode contract](https://github.com/super-productivity/super-productivity/blob/v20.2.0/docs/wiki/3.01-API.md#focus-state-endpoint)
+
+## Project notes
+
+The opt-in `project_notes` capability makes the two read tools discoverable and enables the matching REST routes. Require a project ID for listing and pass it to Desktop as `projectId`. Check that every row belongs to that project before returning the list. Read a note by its ID and verify the returned ID. Desktop's `NOTE_NOT_FOUND` remains a 404, while an unsupported route uses `DESKTOP_FEATURE_UNAVAILABLE`. [Desktop notes contract](https://super-productivity.com/docs/reference/api/#note-endpoints)
+
+## Habits and counters
+
+Map Desktop's authenticated `GET /simple-counters` and `GET /simple-counters/{counter_id}` to read-only `list_simple_counters` and `get_simple_counter`. Normalize `isEnabled` and `countOnDay` to snake case, preserve the native type and units, and include disabled counters. Enforce the opt-in `simple_counters` capability in the shared workflow and check the returned ID on lookup. Separate missing counters from unsupported routes. Verify catalog visibility, values and errors with the simulated Desktop API. [Desktop counter contract](https://super-productivity.com/docs/reference/api/#simple-counter-endpoints)
+
+## Inbox capture
+
+Seed a named `inbox-capture` preset with only `capture_inbox`, and reject combinations of that capability and other permissions during profile validation. Register a limited `create_task` tool and an authenticated `POST /tasks` route using a shared input and result. Omit other data routes and tools for this profile, including status, projects, existing tasks, and write operations that require task inspection. A capture uses Desktop's literal-title creation with the Inbox project ID. The creation journal stores a capture-specific fingerprint and confirms the original task ID internally. A retry reads that journal only. A mismatched response or an uncertain write leaves the request pending and returns an error without task data. Test captures, rejected fields, repeat safety, profile conflicts, and both MCP and REST surfaces with mocks. [Desktop assistant capture permissions](https://super-productivity.com/docs/reference/api/#assistant-access-mcp)
+
+## Task removal and recurrence
+
+Use archive and restore for reversible task removal. Keep recurrence as a separate operation on an existing task so each write has its own verifiable result.

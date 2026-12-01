@@ -9,7 +9,7 @@ from pydantic import BaseModel, ConfigDict, Field, StringConstraints
 
 from .models import Identifier, Notes, Title
 
-Capability = Literal["tasks_write", "timers", "planning_write", "archive", "manual_time", "recurrence"]
+Capability = Literal["tasks_write", "timers", "planning_write", "archive", "manual_time", "recurrence", "project_notes"]
 Language = Annotated[str, StringConstraints(pattern=r"^[a-zA-Z]{2,8}(-[a-zA-Z0-9]{2,8})*$")]
 
 

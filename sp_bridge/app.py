@@ -33,6 +33,7 @@ from .models import (
     PauseInput,
     PauseResult,
     Project,
+    ProjectNote,
     RepeatChanges,
     RepeatRule,
     Search,
@@ -144,6 +145,14 @@ def create_app(
     @api.get("/projects")
     async def list_projects() -> list[Project]:
         return await workflow().desktop.projects()
+
+    @api.get("/notes")
+    async def list_notes(project_id: Identifier) -> list[ProjectNote]:
+        return await workflow().list_notes(project_id)
+
+    @api.get("/notes/{note_id}")
+    async def get_note(note_id: Identifier) -> ProjectNote:
+        return await workflow().get_note(note_id)
 
     @api.get("/tags")
     async def list_tags() -> list[Project]:

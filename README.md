@@ -112,6 +112,16 @@ On Windows, these files live under `%LOCALAPPDATA%\super-productivity-mcp` by de
 
 Use a fresh request ID for every new task, additive time log, or repeat rule. Reuse that ID with the original fields on retry. If the bridge reports `CREATE_OUTCOME_UNKNOWN`, look up the title and verify the outcome before creating another task.
 
+### Enable project notes
+
+```powershell
+super-productivity-mcp profile edit persian-checklist --enable project_notes
+```
+
+Reconnect your MCP client after enabling the capability. Find a project ID with `list_projects`, then call `list_notes` with `{"project_id": "example-project-id"}`. To read a particular note, call `get_note` with `{"note_id": "example-note-id"}`. A Today-only note can have a null `project_id`. Use `get_task` for notes attached to a task.
+
+The matching read-only REST routes are `GET /notes?project_id=...` and `GET /notes/{note_id}`. [Desktop notes API](https://super-productivity.com/docs/reference/api/#note-endpoints)
+
 ### Set time already worked on a date
 
 Launch the MCP client with `super-productivity-mcp stdio --task-only --profile persian-checklist` as its server command. To set the export task’s November 30 total to 25 minutes, call `set_task_time_spent` with the following arguments. Replace the example ID with the ID from `get_task`.

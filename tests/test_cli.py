@@ -148,6 +148,7 @@ class CliTest(TestCase):
         path = self.config_dir.parent / "preset.json"
         self.assertEqual(self.run_cli(
             "profile", "edit", "persian-checklist", "--default-project-id", "WORK", "--enable", "planning_write",
+            "--enable", "project_notes",
         )[0], 0)
         self.assertEqual(self.run_cli("profile", "export", "persian-checklist", str(path))[0], 0)
         exported = path.read_text(encoding="utf-8")
@@ -155,6 +156,7 @@ class CliTest(TestCase):
         data = json.loads(exported)
         self.assertIsNone(data["default_project_id"])
         self.assertIn("planning_write", data["enabled_capabilities"])
+        self.assertIn("project_notes", data["enabled_capabilities"])
         self.assertEqual(self.run_cli("profile", "import", str(path))[0], 1)
         data["name"] = "my-preset"
         cli.write_json(path, data)

@@ -25,6 +25,7 @@ from .models import (
     FinishResult,
     LogTimeInput,
     PauseResult,
+    ProjectNote,
     RepeatChanges,
     RepeatRule,
     StartInput,
@@ -148,6 +149,14 @@ class Workflow:
                 raise BridgeError(503, "JOURNAL_UNAVAILABLE", "The bridge could not lock its creation journal.") from None
             async with acquired:
                 yield
+
+    async def list_notes(self, project_id: str) -> list[ProjectNote]:
+        self.require("project_notes")
+        return await self.desktop.notes(project_id)
+
+    async def get_note(self, note_id: str) -> ProjectNote:
+        self.require("project_notes")
+        return await self.desktop.note(note_id)
 
     async def list_tasks(
         self, query: str | None, project_id: str | None, include_done: bool, limit: int, offset: int,

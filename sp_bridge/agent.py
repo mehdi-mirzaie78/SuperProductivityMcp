@@ -28,6 +28,7 @@ from .models import (
     Notes,
     PauseResult,
     Project,
+    ProjectNote,
     RepeatChanges,
     RepeatRule,
     Search,
@@ -191,6 +192,17 @@ def create_mcp(workflow: Callable[[], Workflow], profile: Profile, *, task_only:
     async def list_projects() -> list[Project]:
         """List active project names and IDs for selecting a project when drafting a new task."""
         return await _invoke(workflow().desktop.projects())
+
+    if profile.allows("project_notes"):
+        @server.tool(annotations=read_only)
+        async def list_notes(project_id: Identifier) -> list[ProjectNote]:
+            """Read standalone notes for one project, including content. Use list_projects to find the project ID."""
+            return await _invoke(workflow().list_notes(project_id))
+
+        @server.tool(annotations=read_only)
+        async def get_note(note_id: Identifier) -> ProjectNote:
+            """Read a standalone note by ID. Use get_task for notes attached to a task."""
+            return await _invoke(workflow().get_note(note_id))
 
     @server.tool(annotations=read_only)
     async def list_tags() -> list[Project]:

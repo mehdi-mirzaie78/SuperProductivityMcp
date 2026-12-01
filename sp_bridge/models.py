@@ -258,6 +258,13 @@ class Project(DesktopData):
     title: str
 
 
+class ProjectNote(DesktopData):
+    id: Identifier
+    content: str
+    project_id: Identifier | None = Field(default=None, validation_alias="projectId")
+    is_pinned_to_today: bool = Field(default=False, validation_alias="isPinnedToToday")
+
+
 class RemoteTracking(DesktopData):
     task_id: Identifier | None = Field(validation_alias="taskId")
     device_label: str = Field(validation_alias="deviceLabel")

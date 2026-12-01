@@ -10,6 +10,7 @@ from .models import (
     ErrorDetail,
     FocusState,
     Project,
+    ProjectNote,
     RepeatRule,
     Status,
     Task,
@@ -51,6 +52,20 @@ class Desktop:
 
     async def projects(self) -> list[Project]:
         return await self._request("GET", "/projects", list[Project])
+
+    async def notes(self, project_id: str) -> list[ProjectNote]:
+        notes = await self._request(
+            "GET", "/notes", list[ProjectNote], params={"projectId": project_id}, feature="project notes",
+        )
+        if any(note.project_id != project_id for note in notes):
+            raise invalid_response()
+        return notes
+
+    async def note(self, note_id: str) -> ProjectNote:
+        note = await self._request("GET", f"/notes/{note_id}", ProjectNote, feature="project notes")
+        if note.id != note_id:
+            raise invalid_response()
+        return note
 
     async def tags(self) -> list[Project]:
         return await self._request("GET", "/tags", list[Project])
@@ -224,6 +239,8 @@ class Desktop:
         code = error.get("code") if isinstance(error, dict) else None
         if status == 404 and code == "TASK_NOT_FOUND":
             return BridgeError(404, "TASK_NOT_FOUND", "The active task was not found.")
+        if status == 404 and code == "NOTE_NOT_FOUND":
+            return BridgeError(404, "NOTE_NOT_FOUND", "The note was not found.")
         if status == 404 and code in ("REPEAT_CFG_NOT_FOUND", "REPEAT_CONFIG_NOT_FOUND"):
             return BridgeError(404, "REPEAT_RULE_NOT_FOUND", "The repeat rule was not found.")
         if status == 404 and code == "PROJECT_NOT_FOUND":

@@ -25,6 +25,7 @@ class DesktopSimulation:
 
     def __init__(self) -> None:
         self.tasks = {}
+        self.notes: dict[str, dict] = {}
         self.current = None
         self.remote = None
         self.writes = []
@@ -46,6 +47,8 @@ class DesktopSimulation:
         self.time_available = True
         self.issue_urls: dict[str, str] = {}
         self.issue_url_lookups: list[str] = []
+        self.notes_available = True
+        self.notes_ignore_project_filter = False
         self.focus: dict | None = {"mode": "Flowtime", "cycle": 1, "isSessionDone": False, "timer": None}
         self.create_ignores_planning = False
         self.repeat_rules: dict[str, dict] = {}
@@ -152,6 +155,18 @@ class DesktopSimulation:
             return self.ok([{"id": "WORK", "title": "Work"}])
         if path == "tags":
             return self.ok([{"id": "FOCUS", "title": "Focus"}])
+        if path == "notes" or path.startswith("notes/"):
+            assert request.method == "GET"
+            if not self.notes_available:
+                return self.error("NOT_FOUND", 404)
+            if path == "notes":
+                project_id = request.query_params["projectId"]
+                return self.ok([
+                    note for note in self.notes.values()
+                    if self.notes_ignore_project_filter or note.get("projectId") == project_id
+                ])
+            note = self.notes.get(path.removeprefix("notes/"))
+            return self.ok(note) if note is not None else self.error("NOTE_NOT_FOUND", 404)
         if path.split("/")[0] == "task-repeat-cfgs":
             return await self.repeat(request, path)
         if path == "tasks" and request.method == "GET":
@@ -795,6 +810,88 @@ class WorkSessionsTest(IsolatedAsyncioTestCase):
             self.assertEqual(result.json()["issue_url"], link)
         self.assertEqual(self.desktop.issue_url_lookups, [hidden])
         self.assertEqual(self.desktop.writes, [])
+
+    async def test_project_notes_are_read_only_and_scoped_across_transports(self):
+        profile = Profile(name="notes-only", enabled_capabilities=("project_notes",))
+        self.settings = replace(self.settings, profile=profile)
+        content = "# Release checklist\n\n- [ ] Validate export"
+        self.desktop.notes = {
+            "note-1": {"id": "note-1", "projectId": "WORK", "content": content, "isPinnedToToday": True},
+            "note-2": {"id": "note-2", "projectId": "WORK", "content": ""},
+            "note-3": {"id": "note-3", "projectId": "OTHER", "content": "Other project's note"},
+            "note-4": {"id": "note-4", "projectId": None, "content": "Today only", "isPinnedToToday": True},
+        }
+        expected = [
+            {"id": "note-1", "project_id": "WORK", "content": content, "is_pinned_to_today": True},
+            {"id": "note-2", "project_id": "WORK", "content": "", "is_pinned_to_today": False},
+        ]
+        async with self.mcp_session() as (session, rest):
+            tools = {tool.name: tool for tool in (await session.list_tools()).tools}
+            for name, argument in (("list_notes", "project_id"), ("get_note", "note_id")):
+                tool = tools[name]
+                self.assertEqual(tool.input_schema["required"], [argument])
+                annotations = tool.annotations
+                assert annotations is not None
+                self.assertIs(annotations.read_only_hint, True)
+            self.assertNotIn("create_task", tools)
+            self.assertTrue((await session.call_tool("list_notes", {})).is_error)
+            self.assertEqual((await rest.get("/notes")).status_code, 422)
+            self.assertEqual((await rest.get("/notes/note-1", headers={"Authorization": ""})).status_code, 401)
+            self.assertEqual(self.desktop.requests, [])
+
+            listed = await session.call_tool("list_notes", {"project_id": "WORK"})
+            self.assertFalse(listed.is_error, listed.content)
+            self.assertEqual(listed.structured_content, {"result": expected})
+            self.assertEqual((await rest.get("/notes", params={"project_id": "WORK"})).json(), expected)
+            self.assertEqual((await rest.get("/notes", params={"project_id": "EMPTY"})).json(), [])
+
+            selected = await session.call_tool("get_note", {"note_id": "note-1"})
+            self.assertFalse(selected.is_error, selected.content)
+            self.assertEqual(selected.structured_content, expected[0])
+            self.assertEqual((await rest.get("/notes/note-1")).json(), expected[0])
+            today_only = await session.call_tool("get_note", {"note_id": "note-4"})
+            self.assertEqual(today_only.structured_content, {
+                "id": "note-4", "project_id": None, "content": "Today only", "is_pinned_to_today": True,
+            })
+        self.assertEqual(self.desktop.writes, [])
+
+    async def test_project_notes_errors_distinguish_capability_version_and_missing_note(self):
+        async with self.mcp_session() as (session, rest):
+            tools = {tool.name for tool in (await session.list_tools()).tools}
+            self.assertTrue({"list_notes", "get_note"}.isdisjoint(tools))
+            for path in ("/notes?project_id=WORK", "/notes/note-1"):
+                denied = await rest.get(path)
+                self.assertEqual(denied.status_code, 403)
+                self.assertEqual(denied.json()["error"]["code"], "CAPABILITY_DISABLED")
+            self.assertEqual(self.desktop.requests, [])
+
+        self.enable("project_notes")
+        async with self.mcp_session() as (session, rest):
+            missing = await rest.get("/notes/missing")
+            self.assertEqual(missing.status_code, 404)
+            self.assertEqual(missing.json()["error"]["code"], "NOTE_NOT_FOUND")
+            result = await session.call_tool("get_note", {"note_id": "missing"})
+            self.assertTrue(result.is_error)
+            message = result.content[0]
+            assert isinstance(message, TextContent)
+            self.assertIn("NOTE_NOT_FOUND", message.text)
+
+            self.desktop.notes_available = False
+            for path in ("/notes?project_id=WORK", "/notes/note-1"):
+                unsupported = await rest.get(path)
+                self.assertEqual(unsupported.status_code, 422)
+                self.assertEqual(unsupported.json()["error"]["code"], "DESKTOP_FEATURE_UNAVAILABLE")
+        self.assertEqual(self.desktop.writes, [])
+
+    async def test_project_notes_reject_mismatched_desktop_responses(self):
+        self.enable("project_notes")
+        self.desktop.notes_ignore_project_filter = True
+        self.desktop.notes["wrong-id"] = {"id": "note-1", "projectId": "OTHER", "content": "Wrong project"}
+        async with self.bridge() as (_, rest):
+            for path in ("/notes?project_id=WORK", "/notes/wrong-id"):
+                response = await rest.get(path)
+                self.assertEqual(response.status_code, 502)
+                self.assertEqual(response.json()["error"]["code"], "DESKTOP_RESPONSE_INVALID")
 
     async def test_planning_updates_clear_and_preserve_fields_across_transports(self):
         profile = Profile(name="planning-only", enabled_capabilities=("planning_write",))
