@@ -7,6 +7,7 @@ from pydantic import (
     BaseModel,
     ConfigDict,
     Field,
+    FiniteFloat,
     SerializerFunctionWrapHandler,
     Strict,
     StrictBool,
@@ -263,6 +264,14 @@ class ProjectNote(DesktopData):
     content: str
     project_id: Identifier | None = Field(default=None, validation_alias="projectId")
     is_pinned_to_today: bool = Field(default=False, validation_alias="isPinnedToToday")
+
+
+class SimpleCounter(DesktopData):
+    id: Identifier
+    title: str
+    type: str
+    is_enabled: bool = Field(validation_alias="isEnabled")
+    count_on_day: dict[str, int | FiniteFloat] = Field(validation_alias="countOnDay")
 
 
 class RemoteTracking(DesktopData):

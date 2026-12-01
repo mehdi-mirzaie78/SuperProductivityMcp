@@ -38,6 +38,7 @@ from .models import (
     RepeatRule,
     Search,
     SetDoneInput,
+    SimpleCounter,
     StartInput,
     StartResult,
     Status,
@@ -153,6 +154,14 @@ def create_app(
     @api.get("/notes/{note_id}")
     async def get_note(note_id: Identifier) -> ProjectNote:
         return await workflow().get_note(note_id)
+
+    @api.get("/simple-counters")
+    async def list_simple_counters() -> list[SimpleCounter]:
+        return await workflow().list_simple_counters()
+
+    @api.get("/simple-counters/{counter_id}")
+    async def get_simple_counter(counter_id: Identifier) -> SimpleCounter:
+        return await workflow().get_simple_counter(counter_id)
 
     @api.get("/tags")
     async def list_tags() -> list[Project]:

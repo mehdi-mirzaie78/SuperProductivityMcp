@@ -32,6 +32,7 @@ from .models import (
     RepeatChanges,
     RepeatRule,
     Search,
+    SimpleCounter,
     StartInput,
     StartResult,
     Status,
@@ -203,6 +204,17 @@ def create_mcp(workflow: Callable[[], Workflow], profile: Profile, *, task_only:
         async def get_note(note_id: Identifier) -> ProjectNote:
             """Read a standalone note by ID. Use get_task for notes attached to a task."""
             return await _invoke(workflow().get_note(note_id))
+
+    if profile.allows("simple_counters"):
+        @server.tool(annotations=read_only)
+        async def list_simple_counters() -> list[SimpleCounter]:
+            """List habits and counters, including disabled counters and recorded values by date."""
+            return await _invoke(workflow().list_simple_counters())
+
+        @server.tool(annotations=read_only)
+        async def get_simple_counter(counter_id: Identifier) -> SimpleCounter:
+            """Read a counter by ID. Stopwatch values in count_on_day are in milliseconds."""
+            return await _invoke(workflow().get_simple_counter(counter_id))
 
     @server.tool(annotations=read_only)
     async def list_tags() -> list[Project]:

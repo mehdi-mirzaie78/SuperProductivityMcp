@@ -24,6 +24,8 @@ FastAPI and the MCP Python SDK share one workflow service in a single local proc
 | `GET /projects` | `list_projects` | Find an active project ID |
 | `GET /notes` | `list_notes` | Read the notes for a supplied project ID |
 | `GET /notes/{note_id}` | `get_note` | Read one standalone note by ID |
+| `GET /simple-counters` | `list_simple_counters` | Read habits and counters, including disabled ones |
+| `GET /simple-counters/{counter_id}` | `get_simple_counter` | Read one counter and its history |
 | `GET /tasks` | `list_tasks` | Search active tasks, optional project and completed filters |
 | `POST /tasks` | `create_task` | Create a task in a project or under a parent |
 | `GET /tasks/{task_id}` | `get_task` | Read title, notes, duration and an opt-in issue link for a selected task |

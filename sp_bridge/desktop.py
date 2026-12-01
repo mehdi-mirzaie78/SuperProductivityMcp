@@ -12,6 +12,7 @@ from .models import (
     Project,
     ProjectNote,
     RepeatRule,
+    SimpleCounter,
     Status,
     Task,
     TaskDetail,
@@ -66,6 +67,15 @@ class Desktop:
         if note.id != note_id:
             raise invalid_response()
         return note
+
+    async def simple_counters(self) -> list[SimpleCounter]:
+        return await self._request("GET", "/simple-counters", list[SimpleCounter], feature="simple counters")
+
+    async def simple_counter(self, counter_id: str) -> SimpleCounter:
+        counter = await self._request("GET", f"/simple-counters/{counter_id}", SimpleCounter, feature="simple counters")
+        if counter.id != counter_id:
+            raise invalid_response()
+        return counter
 
     async def tags(self) -> list[Project]:
         return await self._request("GET", "/tags", list[Project])
@@ -241,6 +251,8 @@ class Desktop:
             return BridgeError(404, "TASK_NOT_FOUND", "The active task was not found.")
         if status == 404 and code == "NOTE_NOT_FOUND":
             return BridgeError(404, "NOTE_NOT_FOUND", "The note was not found.")
+        if status == 404 and code == "SIMPLE_COUNTER_NOT_FOUND":
+            return BridgeError(404, "SIMPLE_COUNTER_NOT_FOUND", "The counter was not found.")
         if status == 404 and code in ("REPEAT_CFG_NOT_FOUND", "REPEAT_CONFIG_NOT_FOUND"):
             return BridgeError(404, "REPEAT_RULE_NOT_FOUND", "The repeat rule was not found.")
         if status == 404 and code == "PROJECT_NOT_FOUND":

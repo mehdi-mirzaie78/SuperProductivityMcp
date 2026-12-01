@@ -26,6 +26,7 @@ class DesktopSimulation:
     def __init__(self) -> None:
         self.tasks = {}
         self.notes: dict[str, dict] = {}
+        self.counters: dict[str, dict] = {}
         self.current = None
         self.remote = None
         self.writes = []
@@ -49,6 +50,7 @@ class DesktopSimulation:
         self.issue_url_lookups: list[str] = []
         self.notes_available = True
         self.notes_ignore_project_filter = False
+        self.counters_available = True
         self.focus: dict | None = {"mode": "Flowtime", "cycle": 1, "isSessionDone": False, "timer": None}
         self.create_ignores_planning = False
         self.repeat_rules: dict[str, dict] = {}
@@ -167,6 +169,14 @@ class DesktopSimulation:
                 ])
             note = self.notes.get(path.removeprefix("notes/"))
             return self.ok(note) if note is not None else self.error("NOTE_NOT_FOUND", 404)
+        if path == "simple-counters" or path.startswith("simple-counters/"):
+            assert request.method == "GET"
+            if not self.counters_available:
+                return self.error("NOT_FOUND", 404)
+            if path == "simple-counters":
+                return self.ok(list(self.counters.values()))
+            counter = self.counters.get(path.removeprefix("simple-counters/"))
+            return self.ok(counter) if counter is not None else self.error("SIMPLE_COUNTER_NOT_FOUND", 404)
         if path.split("/")[0] == "task-repeat-cfgs":
             return await self.repeat(request, path)
         if path == "tasks" and request.method == "GET":
@@ -892,6 +902,65 @@ class WorkSessionsTest(IsolatedAsyncioTestCase):
                 response = await rest.get(path)
                 self.assertEqual(response.status_code, 502)
                 self.assertEqual(response.json()["error"]["code"], "DESKTOP_RESPONSE_INVALID")
+
+    async def test_simple_counters_preserve_history_and_disabled_state_across_transports(self):
+        self.enable("simple_counters")
+        history = {"2026-11-30": 0, "2026-12-01": 1800000}
+        self.desktop.counters = {
+            "watch": {"id": "watch", "title": "Exercise", "type": "StopWatch", "isEnabled": False, "countOnDay": history},
+            "habit": {"id": "habit", "title": "Water", "type": "ClickCounter", "isEnabled": True, "countOnDay": {}},
+        }
+        expected = [
+            {"id": "watch", "title": "Exercise", "type": "StopWatch", "is_enabled": False, "count_on_day": history},
+            {"id": "habit", "title": "Water", "type": "ClickCounter", "is_enabled": True, "count_on_day": {}},
+        ]
+        async with self.mcp_session() as (session, rest):
+            tools = {tool.name: tool for tool in (await session.list_tools()).tools}
+            for name in ("list_simple_counters", "get_simple_counter"):
+                annotations = tools[name].annotations
+                assert annotations is not None
+                self.assertIs(annotations.read_only_hint, True)
+            self.assertEqual(tools["get_simple_counter"].input_schema["required"], ["counter_id"])
+            self.assertEqual((await rest.get("/simple-counters", headers={"Authorization": ""})).status_code, 401)
+            self.assertEqual(self.desktop.requests, [])
+
+            listed = await session.call_tool("list_simple_counters", {})
+            self.assertFalse(listed.is_error, listed.content)
+            self.assertEqual(listed.structured_content, {"result": expected})
+            selected = await session.call_tool("get_simple_counter", {"counter_id": "watch"})
+            self.assertFalse(selected.is_error, selected.content)
+            self.assertEqual(selected.structured_content, expected[0])
+            self.assertEqual((await rest.get("/simple-counters")).json(), expected)
+            self.assertEqual((await rest.get("/simple-counters/watch")).json(), expected[0])
+        self.assertEqual(self.desktop.writes, [])
+
+    async def test_simple_counter_errors_distinguish_permission_version_and_missing_id(self):
+        async with self.mcp_session() as (session, rest):
+            tools = {tool.name for tool in (await session.list_tools()).tools}
+            self.assertTrue({"list_simple_counters", "get_simple_counter"}.isdisjoint(tools))
+            for path in ("/simple-counters", "/simple-counters/missing"):
+                response = await rest.get(path)
+                self.assertEqual(response.status_code, 403)
+                self.assertEqual(response.json()["error"]["code"], "CAPABILITY_DISABLED")
+            self.assertEqual(self.desktop.requests, [])
+
+        self.enable("simple_counters")
+        async with self.bridge() as (_, rest):
+            missing = await rest.get("/simple-counters/missing")
+            self.assertEqual(missing.status_code, 404)
+            self.assertEqual(missing.json()["error"]["code"], "SIMPLE_COUNTER_NOT_FOUND")
+            self.desktop.counters["wrong-id"] = {
+                "id": "habit", "title": "Water", "type": "ClickCounter", "isEnabled": True, "countOnDay": {},
+            }
+            mismatch = await rest.get("/simple-counters/wrong-id")
+            self.assertEqual(mismatch.status_code, 502)
+            self.assertEqual(mismatch.json()["error"]["code"], "DESKTOP_RESPONSE_INVALID")
+            self.desktop.counters_available = False
+            for path in ("/simple-counters", "/simple-counters/missing"):
+                unsupported = await rest.get(path)
+                self.assertEqual(unsupported.status_code, 422)
+                self.assertEqual(unsupported.json()["error"]["code"], "DESKTOP_FEATURE_UNAVAILABLE")
+        self.assertEqual(self.desktop.writes, [])
 
     async def test_planning_updates_clear_and_preserve_fields_across_transports(self):
         profile = Profile(name="planning-only", enabled_capabilities=("planning_write",))

@@ -28,6 +28,7 @@ from .models import (
     ProjectNote,
     RepeatChanges,
     RepeatRule,
+    SimpleCounter,
     StartInput,
     StartResult,
     Status,
@@ -157,6 +158,14 @@ class Workflow:
     async def get_note(self, note_id: str) -> ProjectNote:
         self.require("project_notes")
         return await self.desktop.note(note_id)
+
+    async def list_simple_counters(self) -> list[SimpleCounter]:
+        self.require("simple_counters")
+        return await self.desktop.simple_counters()
+
+    async def get_simple_counter(self, counter_id: str) -> SimpleCounter:
+        self.require("simple_counters")
+        return await self.desktop.simple_counter(counter_id)
 
     async def list_tasks(
         self, query: str | None, project_id: str | None, include_done: bool, limit: int, offset: int,
