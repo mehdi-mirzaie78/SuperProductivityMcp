@@ -27,6 +27,7 @@ from .models import (
     ErrorResponse,
     FinishInput,
     FinishResult,
+    FocusState,
     Identifier,
     LogTimeInput,
     PauseInput,
@@ -134,6 +135,10 @@ def create_app(
     @api.get("/status")
     async def get_status() -> Status:
         return await workflow().desktop.status()
+
+    @api.get("/focus")
+    async def get_focus_state() -> FocusState:
+        return await workflow().desktop.focus_state()
 
     @api.get("/projects")
     async def list_projects() -> list[Project]:

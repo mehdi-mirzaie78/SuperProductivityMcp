@@ -78,6 +78,7 @@ As a user, I want the assistant to produce a useful work log from what I actuall
 - **10.2** The bridge SHALL return available planning dates, deadlines, tag IDs, estimates and recurrence references in task results. `get_status` SHALL expose Desktop's logical date when available. The assistant SHALL use that date for relative scheduling or ask for a calendar date when it is unavailable.
 - **10.3** WHEN updating a task, the bridge SHALL accept typed project, tag, planned date or time, deadline, and estimate fields. Omitted fields SHALL be left to Desktop's existing state and rules. Clearable fields SHALL accept explicit clear values. Invalid dates, conflicting schedule inputs, and unsupported edits on child tasks SHALL produce actionable errors.
 - **10.4** WHEN a move would affect a recurring task series, the bridge SHALL require explicit series-wide intent. The bridge SHALL explain that moving a parent also moves its children. Reparenting SHALL remain outside the Desktop REST workflow.
+- **10.5** WHERE task and planning writes are enabled, `create_task` SHALL accept tags, a planned day or time, a deadline day or time, and an estimate in the initial create request. `null` SHALL behave like omission. The bridge SHALL reject tags on a subtask, honor Desktop's deadline scheduling behavior, and retain request ID compatibility for creates without planning fields.
 
 ## 11. Store and select reusable profiles
 
@@ -97,8 +98,14 @@ As a user, I want the assistant to produce a useful work log from what I actuall
 
 - **13.1** WHERE manual time logging is enabled, the bridge SHALL read the recorded total for a calendar day, add time to that day, or explicitly set its total. It SHALL return the recorded day and task totals and preserve native timer state. Additive requests SHALL require a request ID. IF the outcome is uncertain, THEN a retry SHALL avoid adding time again and provide recovery guidance.
 - **13.2** WHERE recurrence is enabled and supported, the bridge SHALL list repeat configurations and allow creating, changing, pausing, resuming and ending a schedule. Ending recurrence SHALL preserve generated tasks. The bridge SHALL surface unsupported Desktop versions and ambiguous write outcomes without reporting success or blindly replaying a create.
+- **13.3** `get_task` SHALL include a date-to-milliseconds map. Where manual time is enabled, `set_task_time_spent` SHALL set the total for the supplied `date` and return the saved date and task totals. Identical calls SHALL be safe to repeat. Zero SHALL remove the date's entry. The bridge SHALL use Desktop's logical date to reject future dates and report a missing or archived task, a parent that requires subtask logging, or an unsupported Desktop version. The operation SHALL preserve other dates and task fields, including the estimate, notes, plan, and completion.
+- **13.4** The bundled Persian checklist profile SHALL enable manual time in task-only mode. The bridge SHALL upgrade stored copies of the original preset once and retain customized profiles.
 
 ## 14. Run the HTTP bridge in Docker
 
 - **14.1** WHERE Docker host networking can reach Desktop on loopback, the project SHALL provide an optional Linux container that runs the existing HTTP MCP and REST server on the same host as Desktop. The server SHALL use its loopback listener and existing authentication.
 - **14.2** The image SHALL install dependencies from `uv.lock` and receive tokens at runtime. The Compose deployment SHALL store profiles and the request journal in a named volume that survives container replacement.
+
+## 15. Read Focus Mode
+
+- **15.1** `get_focus_state` and authenticated `GET /focus` SHALL report the native Focus Mode, cycle, completion flag, and nullable timer. The timer SHALL include work or break, status, overtime, long break, and millisecond fields. The MCP tool SHALL be callable in task-only, full, and read-only profiles. Unsupported routes and malformed payloads SHALL produce distinct errors.

@@ -28,6 +28,7 @@ class DesktopSimulation:
         self.current = None
         self.remote = None
         self.writes = []
+        self.requests = []
         self.create_loses_response = False
         self.patch_loses_response = False
         self.reject_start = False
@@ -42,6 +43,9 @@ class DesktopSimulation:
         self.also_active: set[str] = set()
         self.time_loses_response = False
         self.time_response_omits_buckets = False
+        self.time_available = True
+        self.focus: dict | None = {"mode": "Flowtime", "cycle": 1, "isSessionDone": False, "timer": None}
+        self.create_ignores_planning = False
         self.repeat_rules: dict[str, dict] = {}
         self.recurrence_available = True
         self.repeat_create_loses_response = False
@@ -127,6 +131,7 @@ class DesktopSimulation:
 
     async def handle(self, request: Request, path: str):
         assert request.headers.get("Authorization") == "Bearer fake-desktop-token"
+        self.requests.append((request.method, path))
         if request.method != "GET":
             self.writes.append((request.method, path))
 
@@ -139,6 +144,8 @@ class DesktopSimulation:
             if self.status_delay:
                 await asyncio.sleep(self.status_delay)
             return self.ok(status)
+        if path == "focus":
+            return self.ok(self.focus) if self.focus is not None else self.error("NOT_FOUND", 404)
         if path == "projects":
             return self.ok([{"id": "WORK", "title": "Work"}])
         if path == "tags":
@@ -167,7 +174,13 @@ class DesktopSimulation:
         if path == "tasks" and request.method == "POST":
             body = await request.json()
             assert body.pop("isIgnoreShortSyntax") is True
+            planning = {
+                name: body.pop(name) for name in ("tagIds", "dueDay", "dueWithTime",
+                                                 "deadlineDay", "deadlineWithTime", "timeEstimate")
+                if name in body
+            }
             if "parentId" in body:
+                assert "tagIds" not in planning
                 assert set(body) <= {"title", "parentId", "notes"}
                 parent = self.tasks.get(body["parentId"])
                 if parent is None:
@@ -182,6 +195,10 @@ class DesktopSimulation:
             else:
                 assert set(body) <= {"title", "projectId", "notes"}
                 task = self.add_task(body["title"], body["projectId"], body.get("notes", ""))
+            if not self.create_ignores_planning:
+                task.update(planning)
+                if self.today and task.get("deadlineDay") == self.today and task.get("dueDay", "") < self.today:
+                    task.update(dueDay=self.today, dueWithTime=None)
             if self.create_loses_response:
                 raise httpx.ReadTimeout("Write committed before the simulated timeout")
             return self.ok(task, 201)
@@ -215,6 +232,8 @@ class DesktopSimulation:
                     raise httpx.ReadTimeout("Archive transition saved before the simulated timeout")
                 return self.ok({"id": task["id"], "archived": True} if archive else task)
             if len(parts) == 3 and parts[2] == "time" and request.method in {"POST", "PUT"}:
+                if not self.time_available:
+                    return self.error("NOT_FOUND", 404)
                 assert not task["subTaskIds"] and task["id"] not in self.archived_tasks
                 return await self.write_day_time(request, task)
             if len(parts) == 3 and parts[2] == "start" and request.method == "POST":
@@ -431,7 +450,6 @@ class WorkSessionsTest(IsolatedAsyncioTestCase):
         self.assertEqual(self.desktop.writes, [("POST", f"tasks/{parent['id']}/restore")])
 
     async def test_day_time_tracks_buckets_and_preserves_running_timer(self):
-        self.enable("manual_time")
         task_id = self.desktop.add_task()["id"]
         self.desktop.current = task_id
         self.desktop.today = "2026-12-01"
@@ -458,8 +476,77 @@ class WorkSessionsTest(IsolatedAsyncioTestCase):
             self.assertEqual((await rest.get("/status")).json()["current_task_id"], task_id)
         self.assertEqual(self.desktop.writes, [("POST", f"tasks/{task_id}/time"), ("PUT", f"tasks/{task_id}/time"), ("PUT", f"tasks/{task_id}/time")])
 
+    async def test_set_task_time_spent_replaces_and_clears_one_date(self):
+        day, other_day = "2026-11-30", "2026-11-28"
+        task = self.desktop.add_task(notes="- [x] Review API")
+        task.update(
+            timeSpentOnDay={day: 300000, other_day: 900000}, timeSpent=1200000,
+            timeEstimate=5400000, dueDay="2026-12-03", isDone=True,
+        )
+        task_id = task["id"]
+        self.desktop.today = "2026-12-01"
+        self.desktop.current = task_id
+        async with self.mcp_session() as (session, rest):
+            async def read_task():
+                result = await session.call_tool("get_task", {"task_id": task_id})
+                self.assertFalse(result.is_error, result.content)
+                assert result.structured_content is not None
+                return result.structured_content
+
+            original = await read_task()
+            self.assertEqual(original["time_spent_on_day"], {day: 300000, other_day: 900000})
+            command = {"task_id": task_id, "date": day, "duration_ms": 1800000}
+            for _ in range(2):
+                saved = await session.call_tool("set_task_time_spent", command)
+                self.assertFalse(saved.is_error, saved.content)
+                self.assertEqual(saved.structured_content, {
+                    "task_id": task_id, "day": day, "day_total_ms": 1800000, "task_total_ms": 2700000,
+                })
+                self.assertEqual(await read_task(), {
+                    **original, "time_spent_on_day": {day: 1800000, other_day: 900000}, "time_spent_ms": 2700000,
+                })
+            for _ in range(2):
+                cleared = await session.call_tool("set_task_time_spent", {**command, "duration_ms": 0})
+                self.assertFalse(cleared.is_error, cleared.content)
+                self.assertEqual(cleared.structured_content, {
+                    "task_id": task_id, "day": day, "day_total_ms": 0, "task_total_ms": 900000,
+                })
+                self.assertEqual(await read_task(), {
+                    **original, "time_spent_on_day": {other_day: 900000}, "time_spent_ms": 900000,
+                })
+            self.assertEqual((await rest.get("/status")).json()["current_task_id"], task_id)
+        self.assertEqual(self.desktop.writes, [("PUT", f"tasks/{task_id}/time")] * 4)
+
+    async def test_set_task_time_spent_reports_date_task_and_version_errors(self):
+        archived = self.desktop.add_task()
+        self.desktop.archived_tasks.add(archived["id"])
+        parent = self.desktop.add_task()
+        child = self.desktop.add_task(parent_id=parent["id"])
+        self.desktop.today = "2026-11-30"
+        valid = {"task_id": child["id"], "date": self.desktop.today, "duration_ms": 300000}
+        async with self.mcp_session() as (session, _):
+            for changes, code in (
+                ({"date": "2026-12-01"}, "INVALID_TIME_DAY"),
+                ({"task_id": "missing"}, "TASK_NOT_FOUND"),
+                ({"task_id": archived["id"]}, "TASK_ARCHIVED"),
+                ({"task_id": parent["id"]}, "LOG_TIME_ON_SUBTASK"),
+            ):
+                result = await session.call_tool("set_task_time_spent", {**valid, **changes})
+                self.assertTrue(result.is_error)
+                message = result.content[0]
+                assert isinstance(message, TextContent)
+                self.assertIn(code, message.text)
+            for changes in ({"date": "2026-02-30"}, {"duration_ms": -1}, {"duration_ms": "300000"}):
+                self.assertTrue((await session.call_tool("set_task_time_spent", {**valid, **changes})).is_error)
+            self.assertEqual(self.desktop.writes, [])
+            self.desktop.time_available = False
+            unsupported = await session.call_tool("set_task_time_spent", valid)
+            self.assertTrue(unsupported.is_error)
+            message = unsupported.content[0]
+            assert isinstance(message, TextContent)
+            self.assertIn("DESKTOP_FEATURE_UNAVAILABLE", message.text)
+
     async def test_day_time_validates_limits_and_retries_unknown_additions_safely(self):
-        self.enable("manual_time")
         parent = self.desktop.add_task()
         task = self.desktop.add_task(parent_id=parent["id"])
         self.desktop.today = "2026-12-01"
@@ -543,7 +630,6 @@ class WorkSessionsTest(IsolatedAsyncioTestCase):
             self.assertEqual(self.desktop.writes.count(("POST", "task-repeat-cfgs")), 1)
 
     async def test_time_write_without_saved_bucket_is_unconfirmed(self):
-        self.enable("manual_time")
         self.desktop.time_response_omits_buckets = True
         task_id = self.desktop.add_task()["id"]
         path = f"/tasks/{task_id}/time"
@@ -553,11 +639,13 @@ class WorkSessionsTest(IsolatedAsyncioTestCase):
             for _ in range(2):
                 added = await rest.post(path, json=command)
                 self.assertEqual(added.json()["error"]["code"], "TIME_LOG_OUTCOME_UNKNOWN")
-            corrected = await rest.put(path, json={"day": day, "duration_ms": 2000})
-            self.assertEqual(corrected.json()["error"]["code"], "TIME_SET_OUTCOME_UNKNOWN")
+            for duration in (2000, 0):
+                corrected = await rest.put(path, json={"day": day, "duration_ms": duration})
+                self.assertEqual(corrected.json()["error"]["code"], "TIME_SET_OUTCOME_UNKNOWN")
             observed = await rest.get(path, params={"day": day})
-            self.assertEqual(observed.json()["day_total_ms"], 2000)
-        self.assertEqual(self.desktop.writes, [("POST", f"tasks/{task_id}/time"), ("PUT", f"tasks/{task_id}/time")])
+            self.assertEqual(observed.json()["day_total_ms"], 0)
+        route = f"tasks/{task_id}/time"
+        self.assertEqual(self.desktop.writes, [("POST", route), ("PUT", route), ("PUT", route)])
 
     async def test_recurrence_version_and_unknown_create_are_distinct_from_missing_rule(self):
         self.enable("recurrence")
@@ -645,6 +733,11 @@ class WorkSessionsTest(IsolatedAsyncioTestCase):
             self.assertIn("clear_fields", fields)
             self.assertNotIn("title", fields)
             self.assertNotIn("create_task", tools)
+            prompt = await session.get_prompt("task_workflow")
+            guidance = prompt.messages[0].content
+            assert isinstance(guidance, TextContent)
+            self.assertNotIn("create_task", guidance.text)
+            self.assertIn("update_task", guidance.text)
             for changes in (
                 {"planned_day": "2026-02-30"}, {"planned_at_ms": "1796140800000"},
                 {"planned_day": "2026-12-02", "planned_at_ms": 1796140800000}, {"tag_ids": None},
@@ -699,12 +792,127 @@ class WorkSessionsTest(IsolatedAsyncioTestCase):
             self.assertEqual(result.json()["project_id"], "WORK")
             self.assertEqual(result.json()["repeat_config_id"], "series-123")
 
+    async def test_create_task_with_planning_saves_fields_and_replays_after_restart(self):
+        self.enable("planning_write")
+        task = self.desktop.add_task()
+        self.desktop.current = task["id"]
+        self.desktop.today = "2026-12-01"
+        command = {
+            "title": "بررسی API", "notes": "- [ ] بررسی پاسخ API", "project_id": "WORK",
+            "planned_day": "2026-11-30", "deadline_day": self.desktop.today, "estimate_ms": 1800000,
+            "tag_ids": ["FOCUS"], "request_id": "create-with-planning",
+        }
+        async with self.mcp_session() as (session, rest):
+            tools = {tool.name: tool for tool in (await session.list_tools()).tools}
+            self.assertIn("estimate_ms", tools["create_task"].input_schema["properties"])
+            created = await session.call_tool("create_task", command)
+            self.assertFalse(created.is_error, created.content)
+            saved = created.structured_content
+            assert saved is not None
+            task_id = saved["id"]
+            self.assertEqual(saved, (await rest.get(f"/tasks/{task_id}")).json())
+            for name in ("title", "notes", "project_id", "deadline_day", "estimate_ms", "tag_ids"):
+                self.assertEqual(saved[name], command[name])
+            self.assertEqual(saved["planned_day"], self.desktop.today)
+            self.assertEqual(self.desktop.current, task["id"])
+
+        async with self.bridge() as (_, rest):
+            replay = await rest.post("/tasks", json=command)
+            self.assertEqual(replay.json(), saved)
+            for changes in ({"estimate_ms": 0}, {"estimate_ms": None}):
+                rejected = await rest.post("/tasks", json={**command, **changes})
+                self.assertEqual(rejected.json()["error"]["code"], "REQUEST_ID_REUSED")
+            self.assertEqual(self.desktop.writes, [("POST", "tasks")])
+            child = await rest.post("/tasks", json={
+                "title": "زیرکار", "notes": "- [ ] بررسی", "parent_task_id": task_id,
+                "planned_at_ms": 1796320800000, "deadline_at_ms": 1796407200000, "estimate_ms": 0,
+                "request_id": "planned-child",
+            })
+            self.assertEqual(child.status_code, 200, child.text)
+            self.assertEqual(child.json()["planned_at_ms"], 1796320800000)
+            self.assertEqual(child.json()["deadline_at_ms"], 1796407200000)
+            self.assertEqual(child.json()["estimate_ms"], 0)
+            self.assertEqual(child.json()["project_id"], "WORK")
+            self.assertEqual(child.json()["parent_id"], task_id)
+
+    async def test_create_task_planning_validates_before_write_and_preserves_conflict_id(self):
+        parent = self.desktop.add_task(project="WORK")
+        command = {"title": "Review", "notes": "- [ ] Review", "request_id": "planned"}
+        async with self.bridge() as (_, rest):
+            blocked = await rest.post("/tasks", json={**command, "estimate_ms": 0})
+            self.assertEqual(blocked.json()["error"]["code"], "CAPABILITY_DISABLED")
+            self.assertEqual(self.desktop.writes, [])
+
+        self.enable("planning_write")
+        async with self.bridge() as (_, rest):
+            for planning in (
+                {"planned_day": "2026-12-01", "planned_at_ms": 1796320800000},
+                {"deadline_day": "2026-12-01", "deadline_at_ms": 1796407200000},
+                {"parent_task_id": parent["id"], "tag_ids": []},
+            ):
+                self.assertEqual((await rest.post("/tasks", json={**command, **planning})).status_code, 422)
+            self.assertEqual(self.desktop.writes, [])
+            self.desktop.create_ignores_planning = True
+            result = await rest.post("/tasks", json={**command, "estimate_ms": 1000})
+            error = result.json()["error"]
+            self.assertEqual(error["code"], "CREATED_TASK_DIFFERS")
+            self.assertIn(error["task_id"], self.desktop.tasks)
+            self.desktop.create_loses_response = True
+            uncertain = {**command, "estimate_ms": 1000, "request_id": "planned-timeout"}
+            for _ in range(2):
+                result = await rest.post("/tasks", json=uncertain)
+                self.assertEqual(result.json()["error"]["code"], "CREATE_OUTCOME_UNKNOWN")
+            self.assertEqual(self.desktop.writes, [("POST", "tasks")] * 2)
+
+    async def test_focus_state_preserves_native_timer_states_and_reports_api_errors(self):
+        self.settings = replace(self.settings, profile=Profile(name="read-only", enabled_capabilities=()))
+        async with self.mcp_session() as (session, rest):
+            idle = await session.call_tool("get_focus_state", {})
+            self.assertEqual(idle.structured_content, {
+                "mode": "Flowtime", "cycle": 1, "is_session_done": False, "timer": None,
+            })
+            self.assertEqual(self.desktop.requests, [("GET", "focus")])
+            self.desktop.focus = {"mode": "Pomodoro", "cycle": 2, "isSessionDone": True, "timer": None}
+            completed_work = await session.call_tool("get_focus_state", {})
+            assert completed_work.structured_content is not None
+            self.assertTrue(completed_work.structured_content["is_session_done"])
+            self.assertIsNone(completed_work.structured_content["timer"])
+
+            timer = {
+                "purpose": "break", "status": "paused", "isOvertime": False, "isLongBreak": True,
+                "elapsedMs": 180000, "remainingMs": 120000, "durationMs": 300000,
+            }
+            self.desktop.focus["timer"] = timer
+            response = await rest.get("/focus")
+            self.assertEqual(response.status_code, 200, response.text)
+            self.assertEqual(response.json()["timer"], {
+                "purpose": "break", "status": "paused", "is_overtime": False, "is_long_break": True,
+                "elapsed_ms": 180000, "remaining_ms": 120000, "duration_ms": 300000,
+            })
+            timer.update(status="done", remainingMs=0, elapsedMs=300000)
+            completed_break = await session.call_tool("get_focus_state", {})
+            assert completed_break.structured_content is not None
+            self.assertEqual(completed_break.structured_content["timer"]["status"], "done")
+
+            self.desktop.focus["mode"] = "Flowtime"
+            timer.update(purpose="work", status="running", elapsedMs=1000, durationMs=0)
+            flowtime = await session.call_tool("get_focus_state", {})
+            assert flowtime.structured_content is not None
+            self.assertEqual(flowtime.structured_content["timer"]["remaining_ms"], 0)
+            self.assertEqual(flowtime.structured_content["timer"]["status"], "running")
+            self.assertEqual((await rest.get("/focus", headers={"Authorization": ""})).status_code, 401)
+            self.desktop.focus = {}
+            self.assertEqual((await rest.get("/focus")).json()["error"]["code"], "DESKTOP_RESPONSE_INVALID")
+            self.desktop.focus = None
+            self.assertEqual((await rest.get("/focus")).json()["error"]["code"], "DESKTOP_FEATURE_UNAVAILABLE")
+            self.assertEqual(self.desktop.writes, [])
+
     async def test_read_only_profile_at_both_entry_points(self):
         self.settings = replace(self.settings, profile=Profile(name="read-only", enabled_capabilities=()))
         task_id = self.desktop.add_task()["id"]
         async with self.mcp_session() as (session, rest):
             self.assertEqual({tool.name for tool in (await session.list_tools()).tools}, {
-                "list_tags", "list_projects", "list_tasks", "get_task", "get_status",
+                "list_tags", "list_projects", "list_tasks", "get_task", "get_status", "get_focus_state",
             })
             self.assertTrue((await session.call_tool("start_timer", {"task_id": task_id})).is_error)
             for method, path, data in (
@@ -766,7 +974,7 @@ class WorkSessionsTest(IsolatedAsyncioTestCase):
     async def test_mcp_starts_and_finishes_same_task_rest_can_read(self):
         async with self.mcp_session() as (session, rest):
             tools = await session.list_tools()
-            self.assertEqual(len(tools.tools), 13)
+            self.assertEqual(len(tools.tools), 18)
             projects = await session.call_tool("list_projects", {})
             self.assertFalse(projects.is_error, projects.content)
             prompt = await session.get_prompt("work_session")

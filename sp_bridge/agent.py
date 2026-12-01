@@ -22,6 +22,7 @@ from .models import (
     Estimate,
     FinishInput,
     FinishResult,
+    FocusState,
     Identifier,
     LogTimeInput,
     Notes,
@@ -130,6 +131,8 @@ def create_mcp(workflow: Callable[[], Workflow], profile: Profile, *, task_only:
     if tasks_write:
         task_guidance += f"{TASK_WRITES}\nActive profile: {profile.name}\n{guidance}\n"
     if planning_write:
+        if tasks_write:
+            task_guidance += "\nSet planning fields in create_task for new tasks.\n"
         task_guidance += "\nUse update_task for planning changes. Read the current tag IDs before adding or removing individual tags.\n"
     if timers:
         task_guidance += TASK_TIMERS
@@ -139,7 +142,12 @@ def create_mcp(workflow: Callable[[], Workflow], profile: Profile, *, task_only:
             "If a local timer blocks archiving, report the conflict and leave the timer running.\n"
         )
     if profile.allows("manual_time"):
-        task_guidance += "\nResolve time logging dates using Desktop's logical day. Use log_time to add time with a stable request ID, and set_day_time to correct a day's total. Read the current bucket after an uncertain write.\n"
+        task_guidance += (
+            "\nResolve time logging dates using Desktop's logical day. Check get_task.time_spent_on_day before changing time. "
+            "Use set_task_time_spent when the user specifies the desired total for a date, including zero to clear it. "
+            "Use log_time with a stable request ID when they ask to add time to the existing total. "
+            "Read the saved day after an uncertain write.\n"
+        )
     if profile.allows("recurrence"):
         task_guidance += "\nList repeat rules before editing a series. Reuse the original request ID to retry creation. Use is_paused=true or false to pause or resume. Ending a rule preserves its generated tasks.\n"
     combined = not task_only and tasks_write and timers
@@ -161,6 +169,11 @@ def create_mcp(workflow: Callable[[], Workflow], profile: Profile, *, task_only:
     async def get_status() -> Status:
         """Check desktop connectivity and see the current local task or SuperSync timer on another device."""
         return await _invoke(workflow().desktop.status())
+
+    @server.tool(annotations=read_only)
+    async def get_focus_state() -> FocusState:
+        """Read Desktop's Focus Mode and any work or break timer, including elapsed and remaining milliseconds."""
+        return await _invoke(workflow().desktop.focus_state())
 
     @server.tool(annotations=read_only)
     async def list_tasks(
@@ -185,16 +198,33 @@ def create_mcp(workflow: Callable[[], Workflow], profile: Profile, *, task_only:
 
     @server.tool(annotations=read_only)
     async def get_task(task_id: Identifier, source: TaskSource = "active") -> Task:
-        """Read task details by ID. Use source=archived or source=all to include archived tasks."""
+        """Read task details including time_spent_on_day, a map from calendar dates to tracked milliseconds.
+
+        Use source=archived or source=all to include archived tasks.
+        """
         return await _invoke(workflow().desktop.task(task_id, source))
 
-    async def create_task(
+    async def create_basic_task(
         title: Title, request_id: Identifier, notes: Notes | None = None, project_id: Identifier | None = None,
         parent_task_id: Identifier | None = None,
     ) -> Task:
         command = _parse(
             CreateInput, title=title, request_id=request_id, notes=notes, project_id=project_id,
             parent_task_id=parent_task_id,
+        )
+        return await _invoke(workflow().create_task(command))
+
+    async def create_planned_task(
+        title: Title, request_id: Identifier, notes: Notes | None = None, project_id: Identifier | None = None,
+        parent_task_id: Identifier | None = None, tag_ids: list[Identifier] | None = None,
+        planned_day: CalendarDay | None = None, planned_at_ms: Timestamp | None = None,
+        deadline_day: CalendarDay | None = None, deadline_at_ms: Timestamp | None = None,
+        estimate_ms: Estimate | None = None,
+    ) -> Task:
+        command = _parse(
+            CreateInput, title=title, request_id=request_id, notes=notes, project_id=project_id,
+            parent_task_id=parent_task_id, tag_ids=tag_ids, planned_day=planned_day, planned_at_ms=planned_at_ms,
+            deadline_day=deadline_day, deadline_at_ms=deadline_at_ms, estimate_ms=estimate_ms,
         )
         return await _invoke(workflow().create_task(command))
 
@@ -293,6 +323,15 @@ def create_mcp(workflow: Callable[[], Workflow], profile: Profile, *, task_only:
             command = _parse(DayTimeInput, day=day, duration_ms=duration_ms)
             return await _invoke(workflow().set_day_time(task_id, command))
 
+        @server.tool(annotations=ToolAnnotations(idempotent_hint=True, open_world_hint=False))
+        async def set_task_time_spent(task_id: Identifier, date: CalendarDay, duration_ms: DayDuration) -> DayTime:
+            """Set the tracked total for a YYYY-MM-DD date. Zero clears the entry.
+
+            Read get_task.time_spent_on_day first to see any existing entry. Returns the saved day and task totals
+            in milliseconds. Use a subtask ID if the selected task has children.
+            """
+            return await set_day_time(task_id, date, duration_ms)
+
     if profile.allows("recurrence"):
         @server.tool(annotations=read_only)
         async def list_repeat_rules(project_id: Identifier | None = None) -> list[RepeatRule]:
@@ -318,10 +357,18 @@ def create_mcp(workflow: Callable[[], Workflow], profile: Profile, *, task_only:
             return await _invoke(workflow().end_repeat_rule(rule_id))
 
     if tasks_write:
-        server.tool(name="create_task", description=(
+        description = (
             "Create a task without starting a timer. Use a fresh request_id for each task, and reuse it for retries. "
-            "Supply either project_id or parent_task_id. Children inherit the parent's project.\n" + guidance
-        ))(create_task)
+            "Supply either project_id or parent_task_id. Children inherit the parent's project."
+        )
+        if planning_write:
+            description += (
+                " Use YYYY-MM-DD for days and Unix milliseconds for times. Supply one representation each for "
+                "the schedule and deadline. Only top-level tasks accept tag_ids. Estimates are in milliseconds."
+            )
+        server.tool(name="create_task", description=f"{description}\n{guidance}")(
+            create_planned_task if planning_write else create_basic_task
+        )
         server.tool()(set_task_done)
     if tasks_write or planning_write:
         description = "Update supplied task fields."

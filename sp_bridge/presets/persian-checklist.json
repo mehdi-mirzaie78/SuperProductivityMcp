@@ -5,7 +5,7 @@
   "technical_terms_language": "en",
   "notes_format": "checklist",
   "default_project_id": null,
-  "enabled_capabilities": ["tasks_write", "timers"],
+  "enabled_capabilities": ["tasks_write", "timers", "manual_time"],
   "drafting_guidance": [
     "Write task titles and notes in Persian even when the brief is in English. Keep technical terms and acronyms such as SSO, API, Session, and Access Token in English. Preserve the spelling and case of identifiers, commands, filenames, and URLs.",
     "Keep a supplied exact title when it follows the language rule. Otherwise draft a concise title that names the work and its scope.",

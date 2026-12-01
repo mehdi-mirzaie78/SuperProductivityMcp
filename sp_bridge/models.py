@@ -60,13 +60,31 @@ PLANNING_FIELDS = {
     "deadline_at_ms": "deadlineWithTime",
     "estimate_ms": "timeEstimate",
 }
+CREATE_PLANNING_FIELDS = PLANNING_FIELDS.keys() - {"project_id"}
 
 
 class Input(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
 
-class CreateInput(Input):
+class PlanningInput(Input):
+    tag_ids: list[Identifier] | None = None
+    planned_day: CalendarDay | None = None
+    planned_at_ms: Timestamp | None = None
+    deadline_day: CalendarDay | None = None
+    deadline_at_ms: Timestamp | None = None
+    estimate_ms: Estimate | None = None
+
+    @model_validator(mode="after")
+    def validate_date_pairs(self) -> Self:
+        if self.planned_day is not None and self.planned_at_ms is not None:
+            raise ValueError("Supply a planned day or a scheduled time for the task.")
+        if self.deadline_day is not None and self.deadline_at_ms is not None:
+            raise ValueError("Supply a deadline day or a deadline time for the task.")
+        return self
+
+
+class CreateInput(PlanningInput):
     title: Title
     request_id: Identifier
     notes: Notes | None = None
@@ -77,6 +95,8 @@ class CreateInput(Input):
     def validate_destination(self) -> Self:
         if self.parent_task_id is not None and self.project_id is not None:
             raise ValueError("Supply either parent_task_id or project_id. A child uses its parent's project.")
+        if self.parent_task_id is not None and self.tag_ids is not None:
+            raise ValueError("Set tags on the parent task. Subtasks inherit their context.")
         return self
 
 
@@ -111,16 +131,10 @@ class FinishInput(Input):
     mark_done: bool = True
 
 
-class UpdateInput(Input):
+class UpdateInput(PlanningInput):
     title: Title | None = None
     notes: Notes | None = None
     project_id: Identifier | None = None
-    tag_ids: list[Identifier] | None = None
-    planned_day: CalendarDay | None = None
-    planned_at_ms: Timestamp | None = None
-    deadline_day: CalendarDay | None = None
-    deadline_at_ms: Timestamp | None = None
-    estimate_ms: Estimate | None = None
     allow_series_move: StrictBool = False
 
     @model_validator(mode="after")
@@ -128,10 +142,6 @@ class UpdateInput(Input):
         for name in ("project_id", "tag_ids", "estimate_ms"):
             if name in self.model_fields_set and getattr(self, name) is None:
                 raise ValueError(f"{name} cannot be null. Use [] to clear tags or 0 to clear an estimate.")
-        if self.planned_day is not None and self.planned_at_ms is not None:
-            raise ValueError("Supply a planned day or a scheduled time for the task.")
-        if self.deadline_day is not None and self.deadline_at_ms is not None:
-            raise ValueError("Supply a deadline day or a deadline time for the task.")
         if self.title is None and self.notes is None and not (self.model_fields_set & PLANNING_FIELDS.keys()):
             raise ValueError("Supply at least one task field to update.")
         return self
@@ -204,9 +214,6 @@ class Task(TaskSummary):
     notes: str = ""
     parent_id: Identifier | None = Field(default=None, validation_alias="parentId")
     subtask_ids: list[Identifier] = Field(default_factory=list, validation_alias="subTaskIds")
-
-
-class TimedTask(Task):
     time_spent_on_day: dict[str, Annotated[int, Field(ge=0)]] = Field(
         default_factory=dict, validation_alias="timeSpentOnDay",
     )
@@ -247,6 +254,23 @@ class Status(DesktopData):
     current_task_id: Identifier | None = Field(validation_alias="currentTaskId")
     tracking_on_other_device: RemoteTracking | None = Field(validation_alias="trackingOnOtherDevice")
     today_str: CalendarDay | None = Field(default=None, validation_alias="todayStr")
+
+
+class FocusTimer(DesktopData):
+    purpose: Literal["work", "break"]
+    status: Literal["running", "paused", "done"]
+    is_overtime: bool = Field(validation_alias="isOvertime")
+    is_long_break: bool = Field(validation_alias="isLongBreak")
+    elapsed_ms: int = Field(ge=0, validation_alias="elapsedMs")
+    remaining_ms: int = Field(ge=0, validation_alias="remainingMs")
+    duration_ms: int = Field(ge=0, validation_alias="durationMs")
+
+
+class FocusState(DesktopData):
+    mode: Literal["Flowtime", "Pomodoro", "Countdown"]
+    cycle: int = Field(ge=1)
+    is_session_done: bool = Field(validation_alias="isSessionDone")
+    timer: FocusTimer | None
 
 
 class TaskPage(BaseModel):

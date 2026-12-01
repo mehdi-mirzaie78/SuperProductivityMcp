@@ -1,7 +1,8 @@
 import json
 import os
+import sqlite3
 import sys
-from contextlib import redirect_stderr, redirect_stdout
+from contextlib import closing, redirect_stderr, redirect_stdout
 from io import StringIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -14,6 +15,7 @@ from mcp.types import TextContent
 
 from sp_bridge import cli
 from sp_bridge.desktop import BridgeError
+from sp_bridge.profiles import persian_checklist
 
 
 class CliTest(TestCase):
@@ -167,6 +169,17 @@ class CliTest(TestCase):
         self.assertEqual(cli.read_json(path)["default_project_id"], "WORK")
         self.assertEqual(self.run_cli("profile", "export", "persian-checklist", str(self.settings_path))[0], 1)
 
+    def test_original_persian_profile_upgrades_once_and_allows_opt_out(self):
+        self.config_dir.mkdir()
+        old = persian_checklist().model_copy(update={"enabled_capabilities": ("tasks_write", "timers")})
+        with closing(sqlite3.connect(self.config_dir / "profiles.sqlite3")) as db, db:
+            db.execute("CREATE TABLE profiles (name TEXT PRIMARY KEY, data TEXT NOT NULL)")
+            db.execute("INSERT INTO profiles VALUES (?, ?)", (old.name, old.model_dump_json()))
+        self.assertEqual(self.run_cli("profile", "use", old.name)[0], 0)
+        self.assertEqual(json.loads(self.run_cli("profile", "show")[1]), persian_checklist().model_dump(mode="json"))
+        self.assertEqual(self.run_cli("profile", "edit", old.name, "--disable", "manual_time")[0], 0)
+        self.assertEqual(json.loads(self.run_cli("profile", "show")[1]), old.model_dump(mode="json"))
+
 
 class InstalledStdioTest(IsolatedAsyncioTestCase):
     async def test_mcp_client_launches_from_outside_project(self):
@@ -174,8 +187,11 @@ class InstalledStdioTest(IsolatedAsyncioTestCase):
             directory = Path(directory)
             config_dir = directory / "isolated config"
             cli.write_json(config_dir / "settings.json", {"desktop_token": "fake-desktop-token"})
+            executable = "super-productivity-mcp.exe" if os.name == "nt" else "super-productivity-mcp"
             params = StdioServerParameters(
-                command=sys.executable, args=["-m", "sp_bridge.cli", "stdio", "--task-only"], cwd=str(directory),
+                command=str(Path(sys.executable).with_name(executable)),
+                args=["stdio", "--task-only", "--profile", "persian-checklist"],
+                cwd=str(directory),
                 env={"SP_BRIDGE_CONFIG_DIR": str(config_dir), "SP_API_TOKEN": "", "SP_BRIDGE_TOKEN": ""},
             )
             async with (
@@ -190,8 +206,12 @@ class InstalledStdioTest(IsolatedAsyncioTestCase):
                 tools = {tool.name: tool for tool in (await session.list_tools()).tools}
                 self.assertEqual(set(tools), {
                     "get_status", "list_tasks", "list_projects", "get_task", "create_task", "update_task", "set_task_done",
-                    "start_timer", "stop_timer", "list_tags",
+                    "start_timer", "stop_timer", "list_tags", "get_focus_state",
+                    "set_task_time_spent", "get_day_time", "log_time", "set_day_time",
                 })
+                time_tool = tools["set_task_time_spent"]
+                self.assertEqual(set(time_tool.input_schema["required"]), {"task_id", "date", "duration_ms"})
+                self.assertIn("time_spent_on_day", (tools["get_task"].output_schema or {})["properties"])
                 self.assertEqual(set(tools["set_task_done"].input_schema["required"]), {"task_id", "is_done"})
                 for name in ("start_timer", "stop_timer"):
                     self.assertEqual(tools[name].input_schema["required"], ["task_id"])
@@ -202,6 +222,7 @@ class InstalledStdioTest(IsolatedAsyncioTestCase):
                 create_task = tools["create_task"]
                 self.assertIn("notes", create_task.input_schema["properties"])
                 self.assertIn("parent_task_id", create_task.input_schema["properties"])
+                self.assertNotIn("estimate_ms", create_task.input_schema["properties"])
                 description = create_task.description
                 assert description is not None
                 self.assertIn("Access Token in English", description)

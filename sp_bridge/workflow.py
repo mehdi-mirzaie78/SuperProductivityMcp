@@ -12,6 +12,7 @@ from filelock import AsyncFileLock, Timeout
 
 from .desktop import INBOX_PROJECT, BridgeError, Desktop, invalid_response
 from .models import (
+    CREATE_PLANNING_FIELDS,
     DAY_MS,
     PLANNING_FIELDS,
     ArchiveResult,
@@ -32,7 +33,6 @@ from .models import (
     Task,
     TaskPage,
     TaskSource,
-    TimedTask,
     UpdateInput,
     Weekday,
     validate_checklist,
@@ -276,7 +276,7 @@ class Workflow:
 
     async def get_day_time(self, task_id: str, day: str) -> DayTime:
         self.require("manual_time")
-        return self._day_time(await self.desktop.timed_task(task_id), day)
+        return self._day_time(await self.desktop.task(task_id), day)
 
     async def log_time(self, task_id: str, command: LogTimeInput) -> DayTime:
         self.require("manual_time")
@@ -304,30 +304,45 @@ class Workflow:
                 if not error.detail.outcome_unknown:
                     raise
                 raise BridgeError(
-                    502, "TIME_SET_OUTCOME_UNKNOWN", "Read that day's total with get_day_time before retrying the correction.",
+                    502, "TIME_SET_OUTCOME_UNKNOWN", "Read that day's total with get_task before retrying the correction.",
                     task_id=task_id, outcome_unknown=True,
                 ) from None
 
     async def _write_day_time(self, task_id: str, command: DayTimeInput, *, add: bool) -> DayTime:
-        task = await self.desktop.timed_task(task_id)
-        today = (await self.desktop.status()).today_str
-        if today is not None and command.day > today:
-            raise BridgeError(422, "INVALID_TIME_DAY", "Choose Desktop's current logical day or an earlier date.")
+        task = await self._find_task(task_id, "active")
+        if task is None:
+            if await self._find_task(task_id, "archived") is not None:
+                raise BridgeError(409, "TASK_ARCHIVED", "Restore the archived task before logging time.", task_id=task_id)
+            raise BridgeError(404, "TASK_NOT_FOUND", "No active task was found for this ID.", task_id=task_id)
         if task.subtask_ids:
             raise BridgeError(422, "LOG_TIME_ON_SUBTASK", "Log time on a subtask. Desktop totals the parent automatically.")
+        status = await self.desktop.status()
+        if status.today_str is not None and command.day > status.today_str:
+            raise BridgeError(
+                422, "INVALID_TIME_DAY", f"Choose {status.today_str} (Desktop's logical day) or an earlier date.",
+            )
         prior_total = task.time_spent_on_day.get(command.day, 0)
         expected_total = (prior_total if add else 0) + command.duration_ms
         if expected_total > DAY_MS:
             raise BridgeError(422, "DAY_TIME_LIMIT", "A task can hold at most 24 hours of recorded time per day.")
         saved = await self.desktop.write_day_time(task_id, command.day, command.duration_ms, add=add)
         result = self._day_time(saved, command.day)
-        # The timer can advance before Desktop reads back the saved bucket.
-        if result.day_total_ms < expected_total:
+        if add:
+            confirmed = result.day_total_ms >= expected_total
+        elif expected_total == 0 and command.day not in saved.time_spent_on_day:
+            confirmed = True
+        else:
+            # A running timer can add time to today's bucket before Desktop reads it back.
+            running_today = status.current_task_id == task_id and command.day == status.today_str
+            confirmed = (expected_total > 0 and result.day_total_ms == expected_total) or (
+                running_today and result.day_total_ms > expected_total
+            )
+        if not confirmed:
             raise invalid_response(outcome_unknown=True)
         return result
 
     @staticmethod
-    def _day_time(task: TimedTask, day: str) -> DayTime:
+    def _day_time(task: Task, day: str) -> DayTime:
         return DayTime(
             task_id=task.id, day=day, day_total_ms=task.time_spent_on_day.get(day, 0), task_total_ms=task.time_spent_ms,
         )
@@ -413,22 +428,28 @@ class Workflow:
 
     async def create_task(self, command: CreateInput) -> Task:
         self.require("tasks_write")
+        planning = command.model_dump(include=CREATE_PLANNING_FIELDS, exclude_none=True)
+        if planning:
+            self.require("planning_write")
         if command.parent_task_id is None:
             fields = ["create_task", command.title, command.project_id, command.notes]
             legacy_fields = ["create_task", command.title, command.project_id or INBOX_PROJECT, command.notes]
         else:
             fields = ["create_subtask", command.title, command.parent_task_id, command.notes]
             legacy_fields = fields
-        fingerprint = self._fingerprint([2, *fields])
+        fingerprint = self._fingerprint([3, *fields, planning] if planning else [2, *fields])
         async with self._mutation():
             creation = self.journal.lookup(command.request_id)
             if creation is not None:
+                if planning:
+                    return await self._saved_task(creation, fingerprint)
                 return await self._saved_task(creation, fingerprint, self._fingerprint(legacy_fields))
             self._validate_notes(command.notes)
             return await self._create_task(
                 command.request_id, fingerprint, command.title, self._project(command.project_id), command.notes,
                 parent_task_id=command.parent_task_id,
                 from_profile=command.parent_task_id is None and command.project_id is None,
+                planning=planning,
             )
 
     async def start_work(self, command: StartInput) -> StartResult:
@@ -511,6 +532,7 @@ class Workflow:
     async def _create_task(
         self, request_id: str, fingerprint: str, title: str, project_id: str, notes: str | None = None,
         *, parent_task_id: str | None = None, from_profile: bool = False,
+        planning: dict[str, Any] | None = None,
     ) -> Task:
         if parent_task_id is not None:
             try:
@@ -528,6 +550,7 @@ class Workflow:
         try:
             task = await self.desktop.create(
                 title, project_id=project_id, notes=notes, parent_task_id=parent_task_id,
+                planning={PLANNING_FIELDS[name]: value for name, value in (planning or {}).items()},
             )
         except BridgeError as error:
             if error.detail.outcome_unknown:
@@ -544,12 +567,34 @@ class Workflow:
             or task.parent_id != parent_task_id
             or (parent_task_id is None and task.project_id != project_id)
             or (notes is not None and task.notes != notes)
+            or (planning and not await self._matches_created_planning(task, planning))
         ):
             raise BridgeError(
                 502, "CREATED_TASK_DIFFERS", "The created task has different fields. Inspect the returned task ID.",
                 task_id=task.id,
             )
         return task
+
+    async def _matches_created_planning(self, task: Task, planning: dict[str, Any]) -> bool:
+        differing = {name for name, value in planning.items() if getattr(task, name) != value}
+        if "tag_ids" in differing and set(task.tag_ids or ()) == set(planning["tag_ids"]):
+            differing.remove("tag_ids")
+        if not differing:
+            return True
+        # A deadline due today can replace an overdue schedule in Desktop.
+        if (
+            differing <= {"planned_day", "planned_at_ms"}
+            and task.planned_day is not None
+            and task.planned_at_ms is None
+            and ("deadline_at_ms" in planning or task.planned_day == planning.get("deadline_day"))
+            and planning.get("planned_day", "") < task.planned_day
+        ):
+            try:
+                return task.planned_day == (await self.desktop.status()).today_str
+            except BridgeError as error:
+                error.detail.task_id = task.id
+                raise
+        return False
 
     @staticmethod
     def _uncertain_creation() -> BridgeError:

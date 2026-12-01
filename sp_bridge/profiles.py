@@ -53,6 +53,14 @@ class ProfileStore:
             for profile in (default, preset):
                 db.execute("INSERT OR IGNORE INTO profiles VALUES (?, ?)", (profile.name, profile.model_dump_json()))
             db.execute("INSERT OR IGNORE INTO selection VALUES (1, ?)", (initial.name,))
+            if db.execute("PRAGMA user_version").fetchone()[0] == 0:
+                # Upgrade the original preset once and retain customized profiles.
+                previous = preset.model_copy(update={"enabled_capabilities": ("tasks_write", "timers")})
+                db.execute(
+                    "UPDATE profiles SET data = ? WHERE name = ? AND data = ?",
+                    (preset.model_dump_json(), preset.name, previous.model_dump_json()),
+                )
+                db.execute("PRAGMA user_version = 1")
 
     def names(self) -> list[str]:
         with closing(sqlite3.connect(self.path)) as db:

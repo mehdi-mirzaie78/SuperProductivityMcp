@@ -8,13 +8,13 @@ from pydantic import TypeAdapter, ValidationError
 from .models import (
     EndRepeatResult,
     ErrorDetail,
+    FocusState,
     Project,
     RepeatRule,
     Status,
     Task,
     TaskSource,
     TaskSummary,
-    TimedTask,
 )
 
 DESKTOP_URL = "http://127.0.0.1:3876"
@@ -44,6 +44,9 @@ class Desktop:
 
     async def status(self) -> Status:
         return await self._request("GET", "/status", Status)
+
+    async def focus_state(self) -> FocusState:
+        return await self._request("GET", "/focus", FocusState, feature="Focus Mode state")
 
     async def projects(self) -> list[Project]:
         return await self._request("GET", "/projects", list[Project])
@@ -81,18 +84,12 @@ class Desktop:
         route = "archive" if archived else "restore"
         await self._request("POST", f"/tasks/{task_id}/{route}", Any, feature="task archive and restore")
 
-    async def timed_task(self, task_id: str) -> TimedTask:
-        task = await self._request("GET", f"/tasks/{task_id}", TimedTask, params={"source": "active"})
-        if task.id != task_id:
-            raise invalid_response()
-        return task
-
-    async def write_day_time(self, task_id: str, day: str, duration_ms: int, *, add: bool) -> TimedTask:
+    async def write_day_time(self, task_id: str, day: str, duration_ms: int, *, add: bool) -> Task:
         task = await self._request(
-            "POST" if add else "PUT", f"/tasks/{task_id}/time", TimedTask,
+            "POST" if add else "PUT", f"/tasks/{task_id}/time", Task,
             json={"date": day, "duration": duration_ms}, feature="manual time logging",
         )
-        if task.id != task_id:
+        if task.id != task_id or "time_spent_on_day" not in task.model_fields_set:
             raise invalid_response(outcome_unknown=True)
         return task
 
@@ -132,8 +129,9 @@ class Desktop:
 
     async def create(
         self, title: str, *, project_id: str, notes: str | None, parent_task_id: str | None,
+        planning: dict[str, Any],
     ) -> Task:
-        payload: dict[str, str | bool] = {"title": title, "isIgnoreShortSyntax": True}
+        payload = {**planning, "title": title, "isIgnoreShortSyntax": True}
         if parent_task_id is not None:
             payload["parentId"] = parent_task_id
         else:
