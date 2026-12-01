@@ -9,16 +9,26 @@ from pydantic import BaseModel, Field, StrictBool, ValidationError
 from . import __version__
 from .desktop import BridgeError
 from .models import (
+    AddedDuration,
+    ArchiveResult,
     CalendarDay,
     ClearPlanningField,
     CreateInput,
+    CreateRepeatInput,
+    DayDuration,
+    DayTime,
+    DayTimeInput,
+    EndRepeatResult,
     Estimate,
     FinishInput,
     FinishResult,
     Identifier,
+    LogTimeInput,
     Notes,
     PauseResult,
     Project,
+    RepeatChanges,
+    RepeatRule,
     Search,
     StartInput,
     StartResult,
@@ -123,6 +133,12 @@ def create_mcp(workflow: Callable[[], Workflow], profile: Profile, *, task_only:
         task_guidance += "\nUse update_task for planning changes. Read the current tag IDs before adding or removing individual tags.\n"
     if timers:
         task_guidance += TASK_TIMERS
+    if profile.allows("archive"):
+        task_guidance += "\nArchive or restore the selected top-level task with its subtasks. Use source=archived to find archived tasks.\n"
+    if profile.allows("manual_time"):
+        task_guidance += "\nResolve time logging dates using Desktop's logical day. Use log_time to add time with a stable request ID, and set_day_time to correct a day's total. Read the current bucket after an uncertain write.\n"
+    if profile.allows("recurrence"):
+        task_guidance += "\nList repeat rules before editing a series. Reuse the original request ID to retry creation. Use is_paused=true or false to pause or resume. Ending a rule preserves its generated tasks.\n"
     combined = not task_only and tasks_write and timers
     session_guidance = f"{WORK_SESSION}\n{language}\n{terms}"
     server = MCPServer(
@@ -239,6 +255,61 @@ def create_mcp(workflow: Callable[[], Workflow], profile: Profile, *, task_only:
         tracked remotely, report a conflict.
         """
         return await _invoke(workflow().stop_timer(task_id))
+
+    if profile.allows("archive"):
+        @server.tool()
+        async def archive_task(task_id: Identifier) -> ArchiveResult:
+            """Archive a top-level task and its subtasks. A repeated call confirms the existing archive state."""
+            return await _invoke(workflow().set_archived(task_id, True))
+
+        @server.tool()
+        async def restore_task(task_id: Identifier) -> ArchiveResult:
+            """Restore a top-level task from the task archive along with its subtasks."""
+            return await _invoke(workflow().set_archived(task_id, False))
+
+    if profile.allows("manual_time"):
+        @server.tool(annotations=read_only)
+        async def get_day_time(task_id: Identifier, day: CalendarDay) -> DayTime:
+            """Read an active task's recorded time for a YYYY-MM-DD day and its total recorded time."""
+            return await _invoke(workflow().get_day_time(task_id, day))
+
+        @server.tool()
+        async def log_time(
+            task_id: Identifier, day: CalendarDay, duration_ms: AddedDuration, request_id: Identifier,
+        ) -> DayTime:
+            """Add time in milliseconds to a day. Use a fresh request ID for each log and reuse it on retry."""
+            command = _parse(LogTimeInput, day=day, duration_ms=duration_ms, request_id=request_id)
+            return await _invoke(workflow().log_time(task_id, command))
+
+        @server.tool()
+        async def set_day_time(task_id: Identifier, day: CalendarDay, duration_ms: DayDuration) -> DayTime:
+            """Replace one day's total in milliseconds. Use zero to clear the day. The running timer continues."""
+            command = _parse(DayTimeInput, day=day, duration_ms=duration_ms)
+            return await _invoke(workflow().set_day_time(task_id, command))
+
+    if profile.allows("recurrence"):
+        @server.tool(annotations=read_only)
+        async def list_repeat_rules(project_id: Identifier | None = None) -> list[RepeatRule]:
+            """List repeat rules including paused rules, optionally filtered by project."""
+            return await _invoke(workflow().list_repeat_rules(project_id))
+
+        @server.tool()
+        async def create_repeat_rule(
+            task_id: Identifier, request_id: Identifier, schedule: RepeatChanges | None = None,
+        ) -> RepeatRule:
+            """Make an active top-level task repeat. The default is daily. Reuse request_id on retry."""
+            command = _parse(CreateRepeatInput, task_id=task_id, request_id=request_id, schedule=schedule or RepeatChanges())
+            return await _invoke(workflow().create_repeat_rule(command))
+
+        @server.tool()
+        async def update_repeat_rule(rule_id: Identifier, changes: RepeatChanges) -> RepeatRule:
+            """Update repeat settings. Use is_paused=true to pause or false to resume. Null clears repeat_until_day."""
+            return await _invoke(workflow().update_repeat_rule(rule_id, changes))
+
+        @server.tool()
+        async def end_repeat_rule(rule_id: Identifier) -> EndRepeatResult:
+            """End a repeat rule and keep all of its generated tasks."""
+            return await _invoke(workflow().end_repeat_rule(rule_id))
 
     if tasks_write:
         server.tool(name="create_task", description=(

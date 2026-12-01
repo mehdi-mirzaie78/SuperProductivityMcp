@@ -76,6 +76,20 @@ Ask the agent “Which tasks are planned for Today?” or “Find completed task
 
 With planning writes enabled, ask the agent to schedule a task, set a separate deadline or estimate, update tags, or move the task to a project. Use `YYYY-MM-DD` for days and Unix milliseconds for times and estimates. Omitted fields follow existing Desktop behavior. For MCP date clears, list the fields in `clear_fields`, such as `["deadline_day", "deadline_at_ms"]`. REST clients can send explicit `null` for those fields. Use an empty tag list to clear tags and zero to clear the estimate. Tag lists replace the current set. Parent project moves include their children, and recurring moves require `allow_series_move: true` because they affect the whole series. [Desktop's task update behavior](https://super-productivity.com/docs/reference/api/#task-endpoints)
 
+## Archive, time logging, and recurrence
+
+Enable the capabilities you want on your profile, then reconnect the MCP client. For the Persian checklist profile, the following command enables all three.
+
+```powershell
+super-productivity-mcp profile edit persian-checklist --enable archive --enable manual_time --enable recurrence
+```
+
+- **Archive and restore.** Ask “Archive my completed export task and its subtasks” or “Restore the export task from the archive.” `archive_task` and `restore_task` take a top-level task ID and return the verified state and child IDs. A task restored into an archived project remains hidden from active search. Restore the project in Desktop to make it visible. [Desktop task archive API](https://super-productivity.com/docs/reference/api/#task-endpoints)
+- **Manual time.** Ask “Add 25 minutes to the export task for November 30” or “Set the recorded time that day to 45 minutes.” Use `get_day_time` to check a `YYYY-MM-DD` bucket, `log_time` to add milliseconds with a fresh request ID, and `set_day_time` to replace the total or clear it with zero. Desktop allows up to 24 hours per day and totals parent tasks from their children. The native timer can keep running. If an add times out, read that day before correcting it and reuse the same request ID for a retry. [Desktop time logging API](https://super-productivity.com/docs/reference/api/#task-endpoints)
+- **Recurrence.** Ask “Repeat this task every second week on Tuesday and Thursday.” Give `create_repeat_rule` the task ID, a request ID, and a schedule with `quick_setting: "CUSTOM"`, `repeat_cycle: "WEEKLY"`, `repeat_every: 2`, and `weekdays: ["tuesday", "thursday"]`. Use `list_repeat_rules` to find the rule. Pass `changes: {"is_paused": true}` to pause or `changes: {"is_paused": false}` to resume. `end_repeat_rule` stops future copies and preserves existing tasks. If create times out, check the task's `repeat_config_id` and the rule list before retrying. If Desktop reports that recurrence is unavailable, update Desktop. [Desktop repeat configurations API](https://super-productivity.com/docs/reference/api/#repeat-config-endpoints)
+
+The same capabilities apply to the REST endpoints. Use `POST /tasks/{task_id}/archive` or `/restore`, `GET /tasks/{task_id}/time?day=YYYY-MM-DD` with `POST` to add or `PUT` to set time, and `/repeat-rules` to list or create rules. Use `PATCH` or `DELETE /repeat-rules/{rule_id}` to update or end a rule. [Bridge OpenAPI schema](http://127.0.0.1:8765/openapi.json)
+
 ## Test with your SuperSync account
 
 1. Open [Super Productivity Desktop](https://github.com/super-productivity/super-productivity/releases). The bridge targets the authenticated desktop API in v20.2.0. Under **Settings → Sync & Backup**, sign in to the same SuperSync account you use in the browser. Enter your existing encryption password if prompted. If Desktop asks which data to use, choose **Use my account’s tasks** to pull your current cloud tasks onto Desktop. Confirm an existing task appears in both apps. [Super Productivity sync setup](https://super-productivity.com/docs/tutorials/configure-data-synchronization/)

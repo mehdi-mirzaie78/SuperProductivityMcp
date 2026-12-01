@@ -5,7 +5,17 @@ from typing import Any, TypeVar
 import httpx
 from pydantic import TypeAdapter, ValidationError
 
-from .models import ErrorDetail, Project, Status, Task, TaskSource, TaskSummary
+from .models import (
+    EndRepeatResult,
+    ErrorDetail,
+    Project,
+    RepeatRule,
+    Status,
+    Task,
+    TaskSource,
+    TaskSummary,
+    TimedTask,
+)
 
 DESKTOP_URL = "http://127.0.0.1:3876"
 INBOX_PROJECT = "INBOX_PROJECT"
@@ -67,6 +77,59 @@ class Desktop:
             raise invalid_response()
         return task
 
+    async def archive_tree(self, task_id: str, archived: bool) -> None:
+        route = "archive" if archived else "restore"
+        await self._request("POST", f"/tasks/{task_id}/{route}", Any, feature="task archive and restore")
+
+    async def timed_task(self, task_id: str) -> TimedTask:
+        task = await self._request("GET", f"/tasks/{task_id}", TimedTask, params={"source": "active"})
+        if task.id != task_id:
+            raise invalid_response()
+        return task
+
+    async def write_day_time(self, task_id: str, day: str, duration_ms: int, *, add: bool) -> TimedTask:
+        task = await self._request(
+            "POST" if add else "PUT", f"/tasks/{task_id}/time", TimedTask,
+            json={"date": day, "duration": duration_ms}, feature="manual time logging",
+        )
+        if task.id != task_id:
+            raise invalid_response(outcome_unknown=True)
+        return task
+
+    async def repeat_rules(self, project_id: str | None) -> list[RepeatRule]:
+        params = {"projectId": project_id} if project_id is not None else {}
+        return await self._request("GET", "/task-repeat-cfgs", list[RepeatRule], params=params, feature="recurrence")
+
+    async def repeat_rule(self, rule_id: str) -> RepeatRule:
+        rule = await self._request("GET", f"/task-repeat-cfgs/{rule_id}", RepeatRule, feature="recurrence")
+        if rule.id != rule_id:
+            raise invalid_response()
+        return rule
+
+    async def create_repeat_rule(self, task_id: str, fields: dict[str, Any]) -> RepeatRule:
+        return await self._request(
+            "POST", "/task-repeat-cfgs", RepeatRule, json={"taskId": task_id, **fields}, feature="recurrence",
+        )
+
+    async def update_repeat_rule(self, rule_id: str, fields: dict[str, Any]) -> RepeatRule:
+        rule = await self._request(
+            "PATCH", f"/task-repeat-cfgs/{rule_id}", RepeatRule, json=fields, feature="recurrence",
+        )
+        pause_unconfirmed = "isPaused" in fields and (
+            "is_paused" not in rule.model_fields_set or rule.is_paused != fields["isPaused"]
+        )
+        if rule.id != rule_id or pause_unconfirmed:
+            raise invalid_response(outcome_unknown=True)
+        return rule
+
+    async def end_repeat_rule(self, rule_id: str) -> EndRepeatResult:
+        result = await self._request(
+            "DELETE", f"/task-repeat-cfgs/{rule_id}", EndRepeatResult, feature="recurrence",
+        )
+        if result.id != rule_id:
+            raise invalid_response(outcome_unknown=True)
+        return result
+
     async def create(
         self, title: str, *, project_id: str, notes: str | None, parent_task_id: str | None,
     ) -> Task:
@@ -95,7 +158,7 @@ class Desktop:
     async def stop(self) -> None:
         await self._request("POST", "/task-control/stop", dict[str, Any])
 
-    async def _request(self, method: str, path: str, result_type: type[T], **kwargs: Any) -> T:
+    async def _request(self, method: str, path: str, result_type: type[T], *, feature: str | None = None, **kwargs: Any) -> T:
         writes = method != "GET"
         try:
             response = await self.client.request(method, path, **kwargs)
@@ -119,22 +182,30 @@ class Desktop:
         try:
             envelope = response.json()
         except ValueError:
+            if feature and response.status_code in (404, 405, 501):
+                raise self._unsupported(feature) from None
             raise invalid_response(outcome_unknown=writes) from None
         if not isinstance(envelope, dict):
             raise invalid_response(outcome_unknown=writes)
         if not response.is_success or envelope.get("ok") is not True:
-            raise self._upstream_error(response.status_code, envelope, writes)
+            raise self._upstream_error(response.status_code, envelope, writes, feature)
         try:
             return TypeAdapter(result_type).validate_python(envelope["data"], strict=True)
         except (KeyError, ValidationError):
             raise invalid_response(outcome_unknown=writes) from None
 
     @staticmethod
-    def _upstream_error(status: int, envelope: dict[str, Any], writes: bool) -> BridgeError:
+    def _unsupported(feature: str) -> BridgeError:
+        return BridgeError(422, "DESKTOP_FEATURE_UNAVAILABLE", f"This Desktop version does not expose {feature} through its Local REST API. Update Super Productivity Desktop.")
+
+    @staticmethod
+    def _upstream_error(status: int, envelope: dict[str, Any], writes: bool, feature: str | None) -> BridgeError:
         error = envelope.get("error")
         code = error.get("code") if isinstance(error, dict) else None
         if status == 404 and code == "TASK_NOT_FOUND":
             return BridgeError(404, "TASK_NOT_FOUND", "The active task was not found.")
+        if status == 404 and code in ("REPEAT_CFG_NOT_FOUND", "REPEAT_CONFIG_NOT_FOUND"):
+            return BridgeError(404, "REPEAT_RULE_NOT_FOUND", "The repeat rule was not found.")
         if status == 404 and code == "PROJECT_NOT_FOUND":
             return BridgeError(404, "PROJECT_NOT_FOUND", "The active project was not found.")
         if status == 404 and code == "PARENT_NOT_FOUND":
@@ -145,6 +216,8 @@ class Desktop:
             return BridgeError(422, "DESKTOP_REJECTED_INPUT", "Super Productivity rejected the task fields.")
         if status == 503 and code == "APP_NOT_READY":
             return BridgeError(503, "DESKTOP_NOT_READY", "Wait for Super Productivity Desktop to finish loading.")
+        if feature and (status in (405, 501) or (status == 404 and code in (None, "NOT_FOUND", "ROUTE_NOT_FOUND"))):
+            return Desktop._unsupported(feature)
         return BridgeError(
             502, "DESKTOP_REQUEST_FAILED", "Super Productivity could not complete the request.",
             outcome_unknown=writes,

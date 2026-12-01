@@ -1,27 +1,40 @@
 import asyncio
 import json
 import sqlite3
+from collections.abc import Awaitable, Callable
 from contextlib import asynccontextmanager, closing
 from dataclasses import dataclass
 from hashlib import sha256
 from pathlib import Path
+from typing import Any, get_args
 
 from filelock import AsyncFileLock, Timeout
 
-from .desktop import INBOX_PROJECT, BridgeError, Desktop
+from .desktop import INBOX_PROJECT, BridgeError, Desktop, invalid_response
 from .models import (
+    DAY_MS,
     PLANNING_FIELDS,
+    ArchiveResult,
     CreateInput,
+    CreateRepeatInput,
+    DayTime,
+    DayTimeInput,
+    EndRepeatResult,
     FinishInput,
     FinishResult,
+    LogTimeInput,
     PauseResult,
+    RepeatChanges,
+    RepeatRule,
     StartInput,
     StartResult,
     Status,
     Task,
     TaskPage,
     TaskSource,
+    TimedTask,
     UpdateInput,
+    Weekday,
     validate_checklist,
 )
 from .profiles import Capability, Profile
@@ -50,6 +63,10 @@ class CreationJournal:
                 columns = {column[1] for column in connection.execute("PRAGMA table_info(creations)")}
                 if "resolved_project_id" not in columns:
                     connection.execute("ALTER TABLE creations ADD COLUMN resolved_project_id TEXT")
+                connection.execute(
+                    "CREATE TABLE IF NOT EXISTS mutation_receipts ("
+                    "request_id TEXT PRIMARY KEY, fingerprint TEXT NOT NULL, receipt TEXT)"
+                )
         except sqlite3.Error:
             raise self._error() from None
 
@@ -78,6 +95,27 @@ class CreationJournal:
 
     def release(self, request_id: str) -> None:
         self._write("DELETE FROM creations WHERE request_id = ? AND task_id IS NULL", (request_id,))
+
+    def lookup_receipt(self, request_id: str) -> tuple[str, str | None] | None:
+        try:
+            with closing(sqlite3.connect(self.path)) as connection:
+                return connection.execute(
+                    "SELECT fingerprint, receipt FROM mutation_receipts WHERE request_id = ?", (request_id,),
+                ).fetchone()
+        except sqlite3.Error:
+            raise self._error() from None
+
+    def reserve_receipt(self, request_id: str, fingerprint: str) -> bool:
+        return self._write(
+            "INSERT OR IGNORE INTO mutation_receipts (request_id, fingerprint) VALUES (?, ?)",
+            (request_id, fingerprint),
+        ) == 1
+
+    def save_receipt(self, request_id: str, receipt: str) -> None:
+        self._write("UPDATE mutation_receipts SET receipt = ? WHERE request_id = ?", (receipt, request_id))
+
+    def release_receipt(self, request_id: str) -> None:
+        self._write("DELETE FROM mutation_receipts WHERE request_id = ? AND receipt IS NULL", (request_id,))
 
     def _write(self, statement: str, parameters: tuple[str | None, ...] = ()) -> int:
         try:
@@ -153,6 +191,217 @@ class Workflow:
             if task.is_done == is_done:
                 return task
             return await self.desktop.update(task_id, {"isDone": is_done})
+
+    async def set_archived(self, task_id: str, archived: bool) -> ArchiveResult:
+        self.require("archive")
+        target: TaskSource = "archived" if archived else "active"
+        origin: TaskSource = "active" if archived else "archived"
+        async with self._mutation():
+            saved = await self._find_task(task_id, target)
+            original = await self._find_task(task_id, origin)
+            task = saved or original
+            if task is None:
+                hidden_task = await self._find_task(task_id, "all")
+                if hidden_task is None:
+                    raise BridgeError(404, "TASK_NOT_FOUND", "The task was not found in the active list or archive.")
+                if archived:
+                    raise BridgeError(409, "TASK_IN_ARCHIVED_PROJECT", "The task is hidden by its archived project. Restore the project first.")
+                target, task, saved = "all", hidden_task, hidden_task
+            self._require_top_level_archive(task)
+            if saved is None:
+                try:
+                    await self.desktop.archive_tree(task_id, archived)
+                except BridgeError as error:
+                    if not error.detail.outcome_unknown:
+                        raise
+                try:
+                    saved = await self._find_task(task_id, target)
+                    original = await self._find_task(task_id, origin)
+                    if not archived and saved is None and original is None:
+                        target = "all"
+                        saved = await self._find_task(task_id, target)
+                except BridgeError:
+                    raise self._archive_unknown(task_id) from None
+            if saved is None or original is not None:
+                raise self._archive_unknown(task_id)
+            children = set(task.subtask_ids) | set(saved.subtask_ids)
+            if children:
+                try:
+                    tasks = await self.desktop.tasks(query=None, project_id=None, include_done=True, source=target)
+                    remaining = await self.desktop.tasks(
+                        query=None, project_id=None, include_done=True, source=origin,
+                    )
+                except BridgeError:
+                    raise self._archive_unknown(task_id) from None
+                if not children.issubset({child.id for child in tasks} & set(saved.subtask_ids)):
+                    raise self._archive_unknown(task_id)
+                if children.intersection(child.id for child in remaining):
+                    raise self._archive_unknown(task_id)
+            return ArchiveResult(
+                task_id=saved.id, archived=archived, subtask_ids=saved.subtask_ids,
+                hidden_by_archived_project=target == "all",
+            )
+
+    @staticmethod
+    def _archive_unknown(task_id: str) -> BridgeError:
+        return BridgeError(
+            502, "ARCHIVE_OUTCOME_UNKNOWN",
+            "Desktop could not confirm the task and its subtasks in the requested location. Check the task source before retrying.",
+            task_id=task_id, outcome_unknown=True,
+        )
+
+    async def _find_task(self, task_id: str, source: TaskSource) -> Task | None:
+        try:
+            return await self.desktop.task(task_id, source)
+        except BridgeError as error:
+            if error.detail.code != "TASK_NOT_FOUND":
+                raise
+            return None
+
+    @staticmethod
+    def _require_top_level_archive(task: Task) -> None:
+        if task.parent_id is not None:
+            raise BridgeError(
+                422, "TOP_LEVEL_TASK_REQUIRED", "Archive or restore the parent task to move its subtasks.",
+                task_id=task.parent_id,
+            )
+
+    async def get_day_time(self, task_id: str, day: str) -> DayTime:
+        self.require("manual_time")
+        return self._day_time(await self.desktop.timed_task(task_id), day)
+
+    async def log_time(self, task_id: str, command: LogTimeInput) -> DayTime:
+        self.require("manual_time")
+        fingerprint = self._fingerprint(["log_time", task_id, command.day, command.duration_ms])
+        unknown = BridgeError(
+            409, "TIME_LOG_OUTCOME_UNKNOWN",
+            "Time may already have been added. Read that day's total with get_day_time before correcting it with set_day_time.",
+            task_id=task_id, outcome_unknown=True,
+        )
+
+        async def add_time() -> str:
+            result = await self._write_day_time(task_id, command, add=True)
+            return result.model_dump_json()
+
+        async with self._mutation():
+            receipt = await self._recorded_write(command.request_id, fingerprint, add_time, unknown)
+        return DayTime.model_validate_json(receipt)
+
+    async def set_day_time(self, task_id: str, command: DayTimeInput) -> DayTime:
+        self.require("manual_time")
+        async with self._mutation():
+            try:
+                return await self._write_day_time(task_id, command, add=False)
+            except BridgeError as error:
+                if not error.detail.outcome_unknown:
+                    raise
+                raise BridgeError(
+                    502, "TIME_SET_OUTCOME_UNKNOWN", "Read that day's total with get_day_time before retrying the correction.",
+                    task_id=task_id, outcome_unknown=True,
+                ) from None
+
+    async def _write_day_time(self, task_id: str, command: DayTimeInput, *, add: bool) -> DayTime:
+        task = await self.desktop.timed_task(task_id)
+        today = (await self.desktop.status()).today_str
+        if today is not None and command.day > today:
+            raise BridgeError(422, "INVALID_TIME_DAY", "Choose Desktop's current logical day or an earlier date.")
+        if task.subtask_ids:
+            raise BridgeError(422, "LOG_TIME_ON_SUBTASK", "Log time on a subtask. Desktop totals the parent automatically.")
+        prior_total = task.time_spent_on_day.get(command.day, 0)
+        expected_total = (prior_total if add else 0) + command.duration_ms
+        if expected_total > DAY_MS:
+            raise BridgeError(422, "DAY_TIME_LIMIT", "A task can hold at most 24 hours of recorded time per day.")
+        saved = await self.desktop.write_day_time(task_id, command.day, command.duration_ms, add=add)
+        result = self._day_time(saved, command.day)
+        # The timer can advance before Desktop reads back the saved bucket.
+        if result.day_total_ms < expected_total:
+            raise invalid_response(outcome_unknown=True)
+        return result
+
+    @staticmethod
+    def _day_time(task: TimedTask, day: str) -> DayTime:
+        return DayTime(
+            task_id=task.id, day=day, day_total_ms=task.time_spent_on_day.get(day, 0), task_total_ms=task.time_spent_ms,
+        )
+
+    async def list_repeat_rules(self, project_id: str | None) -> list[RepeatRule]:
+        self.require("recurrence")
+        return await self.desktop.repeat_rules(project_id)
+
+    async def create_repeat_rule(self, command: CreateRepeatInput) -> RepeatRule:
+        self.require("recurrence")
+        fields = self._repeat_fields(command.schedule)
+        if "repeatUntilDay" in fields and fields["repeatUntilDay"] is None:
+            raise BridgeError(422, "INVALID_INPUT", "Omit repeat_until_day when creating a rule without an end date.")
+        fingerprint = self._fingerprint(["create_repeat_rule", command.task_id, sorted(fields.items())])
+        unknown = BridgeError(
+            409, "REPEAT_CREATE_OUTCOME_UNKNOWN",
+            "A rule may already exist. Check the task's repeat_config_id and list_repeat_rules before attempting another create.",
+            task_id=command.task_id, outcome_unknown=True,
+        )
+        created_rule = None
+
+        async def create() -> str:
+            nonlocal created_rule
+            task = await self.desktop.task(command.task_id)
+            if task.parent_id is not None:
+                raise BridgeError(422, "TOP_LEVEL_TASK_REQUIRED", "Choose an active top-level task to make it repeat.")
+            if task.repeat_config_id is not None:
+                raise BridgeError(409, "TASK_ALREADY_REPEATS", "The task already repeats. Update its existing repeat rule.")
+            created_rule = await self.desktop.create_repeat_rule(task.id, fields)
+            return created_rule.id
+
+        async with self._mutation():
+            rule_id = await self._recorded_write(command.request_id, fingerprint, create, unknown)
+            return created_rule or await self.desktop.repeat_rule(rule_id)
+
+    async def update_repeat_rule(self, rule_id: str, command: RepeatChanges) -> RepeatRule:
+        self.require("recurrence")
+        fields = self._repeat_fields(command)
+        if not fields:
+            raise BridgeError(422, "INVALID_INPUT", "Supply at least one repeat rule field to update.")
+        if "startDate" in fields and "quickSetting" not in fields:
+            raise BridgeError(422, "INVALID_INPUT", "Supply quick_setting when changing the repeat schedule.")
+        async with self._mutation():
+            return await self.desktop.update_repeat_rule(rule_id, fields)
+
+    async def end_repeat_rule(self, rule_id: str) -> EndRepeatResult:
+        self.require("recurrence")
+        async with self._mutation():
+            return await self.desktop.end_repeat_rule(rule_id)
+
+    @staticmethod
+    def _repeat_fields(command: RepeatChanges) -> dict[str, Any]:
+        fields = command.model_dump(by_alias=True, exclude_unset=True, exclude={"weekdays"})
+        if command.weekdays is not None:
+            fields.update({day: day in command.weekdays for day in get_args(Weekday)})
+        return fields
+
+    async def _recorded_write(
+        self, request_id: str, fingerprint: str, operation: Callable[[], Awaitable[str]], unknown: BridgeError,
+    ) -> str:
+        saved = self.journal.lookup_receipt(request_id)
+        if saved is not None:
+            saved_fingerprint, receipt = saved
+            if saved_fingerprint != fingerprint:
+                raise BridgeError(409, "REQUEST_ID_REUSED", "This request ID belongs to a different operation or input.")
+            if receipt is None:
+                raise unknown
+            return receipt
+        if not self.journal.reserve_receipt(request_id, fingerprint):
+            raise BridgeError(409, "REQUEST_IN_PROGRESS", "Retry the original call with the same request ID.")
+        try:
+            receipt = await operation()
+        except BridgeError as error:
+            if error.detail.outcome_unknown:
+                raise unknown from None
+            self.journal.release_receipt(request_id)
+            raise
+        try:
+            self.journal.save_receipt(request_id, receipt)
+        except BridgeError:
+            raise unknown from None
+        return receipt
 
     async def create_task(self, command: CreateInput) -> Task:
         self.require("tasks_write")

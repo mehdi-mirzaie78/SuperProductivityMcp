@@ -17,14 +17,23 @@ from . import __version__
 from .agent import create_mcp
 from .desktop import BridgeError, desktop_session
 from .models import (
+    ArchiveResult,
+    CalendarDay,
     CreateInput,
+    CreateRepeatInput,
+    DayTime,
+    DayTimeInput,
+    EndRepeatResult,
     ErrorResponse,
     FinishInput,
     FinishResult,
     Identifier,
+    LogTimeInput,
     PauseInput,
     PauseResult,
     Project,
+    RepeatChanges,
+    RepeatRule,
     Search,
     SetDoneInput,
     StartInput,
@@ -160,6 +169,42 @@ def create_app(
     @api.put("/tasks/{task_id}/done")
     async def set_task_done(task_id: Identifier, command: SetDoneInput) -> Task:
         return await workflow().set_task_done(task_id, command.is_done)
+
+    @api.post("/tasks/{task_id}/archive")
+    async def archive_task(task_id: Identifier) -> ArchiveResult:
+        return await workflow().set_archived(task_id, True)
+
+    @api.post("/tasks/{task_id}/restore")
+    async def restore_task(task_id: Identifier) -> ArchiveResult:
+        return await workflow().set_archived(task_id, False)
+
+    @api.get("/tasks/{task_id}/time")
+    async def get_day_time(task_id: Identifier, day: CalendarDay) -> DayTime:
+        return await workflow().get_day_time(task_id, day)
+
+    @api.post("/tasks/{task_id}/time")
+    async def log_time(task_id: Identifier, command: LogTimeInput) -> DayTime:
+        return await workflow().log_time(task_id, command)
+
+    @api.put("/tasks/{task_id}/time")
+    async def set_day_time(task_id: Identifier, command: DayTimeInput) -> DayTime:
+        return await workflow().set_day_time(task_id, command)
+
+    @api.get("/repeat-rules")
+    async def list_repeat_rules(project_id: Identifier | None = None) -> list[RepeatRule]:
+        return await workflow().list_repeat_rules(project_id)
+
+    @api.post("/repeat-rules")
+    async def create_repeat_rule(command: CreateRepeatInput) -> RepeatRule:
+        return await workflow().create_repeat_rule(command)
+
+    @api.patch("/repeat-rules/{rule_id}")
+    async def update_repeat_rule(rule_id: Identifier, changes: RepeatChanges) -> RepeatRule:
+        return await workflow().update_repeat_rule(rule_id, changes)
+
+    @api.delete("/repeat-rules/{rule_id}")
+    async def end_repeat_rule(rule_id: Identifier) -> EndRepeatResult:
+        return await workflow().end_repeat_rule(rule_id)
 
     @api.post("/work/start")
     async def start_work(command: StartInput) -> StartResult:

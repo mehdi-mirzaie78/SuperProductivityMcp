@@ -39,6 +39,16 @@ CalendarDay = Annotated[
 ]
 Timestamp = Annotated[int, Strict(), Field(gt=0, le=8_640_000_000_000_000)]
 Estimate = Annotated[int, Strict(), Field(ge=0)]
+DAY_MS = 86_400_000
+DayDuration = Annotated[int, Strict(), Field(ge=0, le=DAY_MS)]
+AddedDuration = Annotated[int, Strict(), Field(gt=0, le=DAY_MS)]
+RepeatDay = Annotated[CalendarDay, StringConstraints(pattern=r"^[1-9][0-9]{3}-[0-9]{2}-[0-9]{2}$")]
+Weekday = Literal["monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday"]
+RepeatCycle = Literal["DAILY", "WEEKLY", "MONTHLY", "YEARLY"]
+RepeatPreset = Literal[
+    "DAILY", "MONDAY_TO_FRIDAY", "WEEKLY_CURRENT_WEEKDAY", "MONTHLY_CURRENT_DATE",
+    "MONTHLY_FIRST_DAY", "MONTHLY_LAST_DAY", "MONTHLY_NTH_WEEKDAY", "YEARLY_CURRENT_DATE", "CUSTOM",
+]
 TaskSource = Literal["active", "archived", "all"]
 ClearPlanningField = Literal["planned_day", "planned_at_ms", "deadline_day", "deadline_at_ms"]
 PLANNING_FIELDS = {
@@ -127,6 +137,49 @@ class UpdateInput(Input):
         return self
 
 
+class DayTimeInput(Input):
+    day: CalendarDay
+    duration_ms: DayDuration
+
+
+class LogTimeInput(DayTimeInput):
+    duration_ms: AddedDuration
+    request_id: Identifier
+
+
+class RepeatChanges(Input):
+    quick_setting: RepeatPreset | None = Field(default=None, serialization_alias="quickSetting")
+    start_date: RepeatDay | None = Field(default=None, serialization_alias="startDate")
+    repeat_cycle: RepeatCycle | None = Field(default=None, serialization_alias="repeatCycle")
+    repeat_every: Annotated[int, Strict(), Field(ge=1, le=1000)] | None = Field(
+        default=None, serialization_alias="repeatEvery",
+    )
+    weekdays: list[Weekday] | None = None
+    repeat_from_completion_date: StrictBool | None = Field(default=None, serialization_alias="repeatFromCompletionDate")
+    repeat_until_day: RepeatDay | None = Field(default=None, serialization_alias="repeatUntilDay")
+    is_paused: StrictBool | None = Field(default=None, serialization_alias="isPaused")
+    skip_overdue: StrictBool | None = Field(default=None, serialization_alias="skipOverdue")
+
+    @model_validator(mode="after")
+    def validate_schedule(self) -> Self:
+        if any(getattr(self, name) is None for name in self.model_fields_set - {"repeat_until_day"}):
+            raise ValueError("Only repeat_until_day can be cleared with null.")
+        custom_fields = {"repeat_cycle", "repeat_every", "weekdays", "repeat_from_completion_date"}
+        if self.model_fields_set & custom_fields and self.quick_setting != "CUSTOM":
+            raise ValueError("Use quick_setting=CUSTOM with a cycle, interval, weekdays or completion-based scheduling.")
+        if self.repeat_cycle == "WEEKLY" and self.weekdays == []:
+            raise ValueError("Select at least one weekday for a weekly schedule.")
+        if self.start_date and self.repeat_until_day and self.repeat_until_day < self.start_date:
+            raise ValueError("repeat_until_day must be on or after start_date.")
+        return self
+
+
+class CreateRepeatInput(Input):
+    task_id: Identifier
+    request_id: Identifier
+    schedule: RepeatChanges = Field(default_factory=RepeatChanges)
+
+
 class DesktopData(BaseModel):
     # MCP describes the response with the same field names it serializes.
     model_config = ConfigDict(strict=True, json_schema_mode_override="serialization")
@@ -151,6 +204,33 @@ class Task(TaskSummary):
     notes: str = ""
     parent_id: Identifier | None = Field(default=None, validation_alias="parentId")
     subtask_ids: list[Identifier] = Field(default_factory=list, validation_alias="subTaskIds")
+
+
+class TimedTask(Task):
+    time_spent_on_day: dict[str, Annotated[int, Field(ge=0)]] = Field(
+        default_factory=dict, validation_alias="timeSpentOnDay",
+    )
+
+
+class RepeatRule(DesktopData):
+    id: Identifier
+    title: str | None = None
+    project_id: Identifier | None = Field(default=None, validation_alias="projectId")
+    quick_setting: str | None = Field(default=None, validation_alias="quickSetting")
+    start_date: str | None = Field(default=None, validation_alias="startDate")
+    repeat_cycle: str | None = Field(default=None, validation_alias="repeatCycle")
+    repeat_every: int | None = Field(default=None, validation_alias="repeatEvery")
+    monday: bool | None = None
+    tuesday: bool | None = None
+    wednesday: bool | None = None
+    thursday: bool | None = None
+    friday: bool | None = None
+    saturday: bool | None = None
+    sunday: bool | None = None
+    repeat_from_completion_date: bool | None = Field(default=None, validation_alias="repeatFromCompletionDate")
+    repeat_until_day: str | None = Field(default=None, validation_alias="repeatUntilDay")
+    is_paused: bool = Field(default=False, validation_alias="isPaused")
+    skip_overdue: bool | None = Field(default=None, validation_alias="skipOverdue")
 
 
 class Project(DesktopData):
@@ -187,6 +267,25 @@ class PauseResult(BaseModel):
 class FinishResult(BaseModel):
     task: Task
     timer_stopped: bool
+
+
+class ArchiveResult(BaseModel):
+    task_id: Identifier
+    archived: bool
+    subtask_ids: list[Identifier]
+    hidden_by_archived_project: bool = False
+
+
+class DayTime(BaseModel):
+    task_id: Identifier
+    day: CalendarDay
+    day_total_ms: int = Field(ge=0)
+    task_total_ms: int = Field(ge=0)
+
+
+class EndRepeatResult(DesktopData):
+    id: Identifier
+    deleted: Literal[True]
 
 
 class ErrorDetail(BaseModel):

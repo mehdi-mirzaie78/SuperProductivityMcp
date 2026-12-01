@@ -17,7 +17,7 @@ from mcp.client.streamable_http import streamable_http_client
 from mcp.types import TextContent
 
 from sp_bridge.app import Settings, create_app
-from sp_bridge.profiles import Profile, persian_checklist
+from sp_bridge.profiles import Capability, Profile, persian_checklist
 
 
 class DesktopSimulation:
@@ -35,16 +35,26 @@ class DesktopSimulation:
         self.status_delay = 0.0
         self.archived_projects: set[str] = set()
         self.archived_tasks: set[str] = set()
+        self.archive_ignores_children = False
+        self.archive_loses_response = False
+        self.restore_leaves_archived_children = False
+        self.also_active: set[str] = set()
+        self.time_loses_response = False
+        self.time_response_omits_buckets = False
+        self.repeat_rules: dict[str, dict] = {}
+        self.recurrence_available = True
+        self.repeat_create_loses_response = False
+        self.repeat_response_omits_pause_state = False
         self.today: str | None = None
         self.parent_project_on_create: str | None = None
         self.app = FastAPI()
-        self.app.add_api_route("/{path:path}", self.handle, methods=["GET", "POST", "PATCH"])
+        self.app.add_api_route("/{path:path}", self.handle, methods=["GET", "POST", "PUT", "PATCH", "DELETE"])
 
     def add_task(self, title="Existing task", project="INBOX_PROJECT", notes="", *, parent_id=None) -> dict:
         task_id = f"task-{len(self.tasks) + 1}"
         task = {
             "id": task_id, "title": title, "projectId": project, "notes": notes,
-            "isDone": False, "timeSpent": 0, "subTaskIds": [],
+            "isDone": False, "timeSpent": 0, "timeSpentOnDay": {}, "subTaskIds": [],
         }
         self.tasks[task_id] = task
         if parent_id is not None:
@@ -63,6 +73,57 @@ class DesktopSimulation:
             status_code=status,
         )
 
+    async def repeat(self, request: Request, path: str):
+        if not self.recurrence_available:
+            return self.error("NOT_FOUND", 404)
+        if path == "task-repeat-cfgs":
+            if request.method == "GET":
+                project = request.query_params.get("projectId")
+                return self.ok([rule for rule in self.repeat_rules.values() if project is None or project == rule["projectId"]])
+            assert request.method == "POST"
+            changes = await request.json()
+            task = self.tasks[changes.pop("taskId")]
+            rule_id = f"repeat-{len(self.repeat_rules) + 1}"
+            rule = {
+                "id": rule_id, "title": task["title"], "projectId": task["projectId"], "isPaused": False,
+                "quickSetting": "DAILY", "repeatCycle": "DAILY", "repeatEvery": 1, **changes,
+            }
+            task["repeatCfgId"] = rule_id
+            self.repeat_rules[rule_id] = rule
+            if self.repeat_create_loses_response:
+                raise httpx.ReadTimeout("Rule created before the simulated timeout")
+            return self.ok(rule, 201)
+        rule_id = path.split("/")[1]
+        rule = self.repeat_rules.get(rule_id)
+        if rule is None:
+            return self.error("REPEAT_CFG_NOT_FOUND", 404)
+        if request.method == "DELETE":
+            del self.repeat_rules[rule_id]
+            return self.ok({"id": rule_id, "deleted": True})
+        if request.method == "PATCH":
+            rule.update(await request.json())
+            if self.repeat_response_omits_pause_state:
+                return self.ok({field: value for field, value in rule.items() if field != "isPaused"})
+        return self.ok(rule)
+
+    async def write_day_time(self, request: Request, task: dict):
+        body = await request.json()
+        assert set(body) == {"date", "duration"}
+        day = body["date"]
+        buckets = task["timeSpentOnDay"]
+        total = buckets.get(day, 0) + body["duration"] if request.method == "POST" else body["duration"]
+        assert 0 <= total <= 86_400_000
+        if total:
+            buckets[day] = total
+        else:
+            buckets.pop(day, None)
+        task["timeSpent"] = sum(buckets.values())
+        if self.time_loses_response:
+            raise httpx.ReadTimeout("Time saved before the simulated timeout")
+        if self.time_response_omits_buckets:
+            return self.ok({field: value for field, value in task.items() if field != "timeSpentOnDay"})
+        return self.ok(task)
+
     async def handle(self, request: Request, path: str):
         assert request.headers.get("Authorization") == "Bearer fake-desktop-token"
         if request.method != "GET":
@@ -79,6 +140,8 @@ class DesktopSimulation:
             return self.ok([{"id": "WORK", "title": "Work"}])
         if path == "tags":
             return self.ok([{"id": "FOCUS", "title": "Focus"}])
+        if path.split("/")[0] == "task-repeat-cfgs":
+            return await self.repeat(request, path)
         if path == "tasks" and request.method == "GET":
             query = request.query_params.get("query", "").lower()
             project = request.query_params.get("projectId")
@@ -88,7 +151,10 @@ class DesktopSimulation:
             return self.ok([
                 task for task in self.tasks.values() if query in task["title"].lower()
                 and (project is None or project == task["projectId"]) and (include_done or not task["isDone"])
-                and (source == "all" or (task["id"] in self.archived_tasks) == (source == "archived"))
+                and (
+                    source == "all" or (task["id"] in self.archived_tasks) == (source == "archived")
+                    or (source == "active" and task["id"] in self.also_active)
+                )
                 and (source != "active" or task["projectId"] not in self.archived_projects)
                 and (
                     tag is None or tag in task.get("tagIds", [])
@@ -127,6 +193,25 @@ class DesktopSimulation:
             task = self.tasks.get(parts[1])
             if task is None:
                 return self.error("TASK_NOT_FOUND", 404)
+            if len(parts) == 3 and parts[2] in {"archive", "restore"} and request.method == "POST":
+                assert not task.get("parentId")
+                archive = parts[2] == "archive"
+                task_ids = [task["id"]]
+                if not self.archive_ignores_children:
+                    task_ids.extend(task["subTaskIds"])
+                if archive:
+                    self.archived_tasks.update(task_ids)
+                else:
+                    self.archived_tasks.difference_update(task_ids)
+                    if self.restore_leaves_archived_children:
+                        self.archived_tasks.update(task["subTaskIds"])
+                        self.also_active.update(task["subTaskIds"])
+                if self.archive_loses_response:
+                    raise httpx.ReadTimeout("Archive transition saved before the simulated timeout")
+                return self.ok({"id": task["id"], "archived": True} if archive else task)
+            if len(parts) == 3 and parts[2] == "time" and request.method in {"POST", "PUT"}:
+                assert not task["subTaskIds"] and task["id"] not in self.archived_tasks
+                return await self.write_day_time(request, task)
             if len(parts) == 3 and parts[2] == "start" and request.method == "POST":
                 if self.reject_start:
                     return self.error("APP_NOT_READY", 503)
@@ -135,7 +220,9 @@ class DesktopSimulation:
                 return self.ok({"currentTaskId": task["id"]})
             if len(parts) == 2 and request.method == "GET":
                 assert request.query_params.get("source") == "active"
-                if task["projectId"] in self.archived_projects or task["id"] in self.archived_tasks:
+                if task["projectId"] in self.archived_projects or (
+                    task["id"] in self.archived_tasks and task["id"] not in self.also_active
+                ):
                     return self.error("TASK_NOT_FOUND", 404)
                 return self.ok(task)
             if len(parts) == 2 and request.method == "PATCH":
@@ -186,6 +273,236 @@ class WorkSessionsTest(IsolatedAsyncioTestCase):
         ):
             await session.initialize()
             yield session, rest
+
+    def enable(self, *names: Capability) -> None:
+        profile = persian_checklist()
+        capabilities = profile.enabled_capabilities + names
+        self.settings = replace(self.settings, profile=profile.model_copy(update={"enabled_capabilities": capabilities}))
+
+    async def test_archive_and_restore_tree_are_verified_and_repeat_safe(self):
+        self.enable("archive")
+        parent = self.desktop.add_task()
+        child = self.desktop.add_task(parent_id=parent["id"])
+        hidden = self.desktop.add_task(project="ARCHIVED_PROJECT")
+        self.desktop.archived_projects.add(hidden["projectId"])
+        original_fields = {
+            "task_id": parent["id"], "subtask_ids": [child["id"]], "hidden_by_archived_project": False,
+        }
+        async with self.mcp_session() as (session, rest):
+            blocked = await rest.post(f"/tasks/{hidden['id']}/archive")
+            self.assertEqual(blocked.json()["error"]["code"], "TASK_IN_ARCHIVED_PROJECT")
+            already_restored = await rest.post(f"/tasks/{hidden['id']}/restore")
+            self.assertTrue(already_restored.json()["hidden_by_archived_project"])
+            self.assertFalse(already_restored.json()["archived"])
+            blocked = await rest.post(f"/tasks/{child['id']}/archive")
+            self.assertEqual(blocked.json()["error"]["task_id"], parent["id"])
+            self.assertEqual(blocked.json()["error"]["code"], "TOP_LEVEL_TASK_REQUIRED")
+            self.assertEqual(self.desktop.writes, [])
+
+            self.desktop.archive_loses_response = True
+            for _ in range(2):
+                archived = await session.call_tool("archive_task", {"task_id": parent["id"]})
+                self.assertFalse(archived.is_error, archived.content)
+                self.assertEqual(archived.structured_content, {**original_fields, "archived": True})
+            self.assertEqual((await rest.get(f"/tasks/{child['id']}", params={"source": "archived"})).status_code, 200)
+            blocked = await rest.post(f"/tasks/{child['id']}/restore")
+            self.assertEqual(blocked.json()["error"]["code"], "TOP_LEVEL_TASK_REQUIRED")
+
+            for _ in range(2):
+                restored = await rest.post(f"/tasks/{parent['id']}/restore")
+                self.assertEqual(restored.json(), {**original_fields, "archived": False})
+            self.assertEqual((await rest.get(f"/tasks/{child['id']}")).status_code, 200)
+            self.assertEqual(self.desktop.writes, [
+                ("POST", f"tasks/{parent['id']}/archive"), ("POST", f"tasks/{parent['id']}/restore"),
+            ])
+            self.desktop.archived_tasks.add(hidden["id"])
+            for _ in range(2):
+                restored_hidden = await rest.post(f"/tasks/{hidden['id']}/restore")
+                self.assertTrue(restored_hidden.json()["hidden_by_archived_project"])
+                self.assertFalse(restored_hidden.json()["archived"])
+            self.assertEqual(self.desktop.writes.count(("POST", f"tasks/{hidden['id']}/restore")), 1)
+
+    async def test_archive_reports_unconfirmed_children_even_on_retry(self):
+        self.enable("archive")
+        parent = self.desktop.add_task()
+        self.desktop.add_task(parent_id=parent["id"])
+        self.desktop.archive_ignores_children = True
+        async with self.bridge() as (_, rest):
+            for _ in range(2):
+                response = await rest.post(f"/tasks/{parent['id']}/archive")
+                self.assertEqual(response.status_code, 502)
+                self.assertEqual(response.json()["error"]["code"], "ARCHIVE_OUTCOME_UNKNOWN")
+                self.assertTrue(response.json()["error"]["outcome_unknown"])
+        self.assertEqual(len(self.desktop.writes), 1)
+
+    async def test_restore_reports_children_that_remain_in_archive(self):
+        self.enable("archive")
+        parent = self.desktop.add_task()
+        child = self.desktop.add_task(parent_id=parent["id"])
+        self.desktop.archived_tasks.update((parent["id"], child["id"]))
+        self.desktop.restore_leaves_archived_children = True
+        async with self.bridge() as (_, rest):
+            for _ in range(2):
+                response = await rest.post(f"/tasks/{parent['id']}/restore")
+                self.assertEqual(response.json()["error"]["code"], "ARCHIVE_OUTCOME_UNKNOWN")
+            self.assertEqual((await rest.get(f"/tasks/{child['id']}")).status_code, 200)
+            self.assertEqual((await rest.get(f"/tasks/{child['id']}", params={"source": "archived"})).status_code, 200)
+        self.assertEqual(self.desktop.writes, [("POST", f"tasks/{parent['id']}/restore")])
+
+    async def test_day_time_tracks_buckets_and_preserves_running_timer(self):
+        self.enable("manual_time")
+        task_id = self.desktop.add_task()["id"]
+        self.desktop.current = task_id
+        self.desktop.today = "2026-12-01"
+        path = f"/tasks/{task_id}/time"
+        day = "2026-11-30"
+        async with self.mcp_session() as (session, rest):
+            zero = await rest.get(path, params={"day": day})
+            self.assertEqual(zero.json(), {"task_id": task_id, "day": day, "day_total_ms": 0, "task_total_ms": 0})
+            command = {"task_id": task_id, "day": day, "duration_ms": 1800000, "request_id": "time-a"}
+            for _ in range(2):
+                added = await session.call_tool("log_time", command)
+                self.assertFalse(added.is_error, added.content)
+                assert added.structured_content is not None
+                self.assertEqual(added.structured_content["day_total_ms"], 1800000)
+            mismatch = await rest.post(path, json={"day": day, "duration_ms": 3, "request_id": "time-a"})
+            self.assertEqual(mismatch.json()["error"]["code"], "REQUEST_ID_REUSED")
+            second_day = await rest.put(path, json={"day": self.desktop.today, "duration_ms": 60000})
+            self.assertEqual(second_day.json()["task_total_ms"], 1860000)
+            cleared = await session.call_tool("set_day_time", {"task_id": task_id, "day": day, "duration_ms": 0})
+            self.assertFalse(cleared.is_error, cleared.content)
+            self.assertEqual(cleared.structured_content, {
+                "task_id": task_id, "day": day, "day_total_ms": 0, "task_total_ms": 60000,
+            })
+            self.assertEqual((await rest.get("/status")).json()["current_task_id"], task_id)
+        self.assertEqual(self.desktop.writes, [("POST", f"tasks/{task_id}/time"), ("PUT", f"tasks/{task_id}/time"), ("PUT", f"tasks/{task_id}/time")])
+
+    async def test_day_time_validates_limits_and_retries_unknown_additions_safely(self):
+        self.enable("manual_time")
+        parent = self.desktop.add_task()
+        task = self.desktop.add_task(parent_id=parent["id"])
+        self.desktop.today = "2026-12-01"
+        day = "2026-12-01"
+        task.update(timeSpentOnDay={day: 86_399_000}, timeSpent=86_399_000)
+        path = f"/tasks/{task['id']}/time"
+        command = {"day": day, "duration_ms": 1000, "request_id": "uncertain-time"}
+        async with self.bridge() as (_, rest):
+            for invalid in (
+                {**command, "day": "2026-02-30"}, {**command, "day": "2026-12-02"},
+                {**command, "duration_ms": "1000"}, {**command, "duration_ms": 1001},
+                {**command, "duration_ms": 0}, {**command, "duration_ms": 86_400_001},
+            ):
+                self.assertEqual((await rest.post(path, json=invalid)).status_code, 422)
+            blocked = await rest.post(f"/tasks/{parent['id']}/time", json=command)
+            self.assertEqual(blocked.json()["error"]["code"], "LOG_TIME_ON_SUBTASK")
+            self.assertEqual(self.desktop.writes, [])
+            self.desktop.time_loses_response = True
+            response = await rest.post(path, json=command)
+            self.assertEqual(response.json()["error"]["code"], "TIME_LOG_OUTCOME_UNKNOWN")
+        self.desktop.time_loses_response = False
+        async with self.bridge() as (_, rest):
+            replay = await rest.post(path, json=command)
+            self.assertEqual(replay.json()["error"]["code"], "TIME_LOG_OUTCOME_UNKNOWN")
+            observed = await rest.get(path, params={"day": day})
+            self.assertEqual(observed.json()["day_total_ms"], 86_400_000)
+            self.assertEqual(len(self.desktop.writes), 1)
+            self.desktop.time_loses_response = True
+            correction = await rest.put(path, json={"day": day, "duration_ms": 1800000})
+            self.assertEqual(correction.json()["error"]["code"], "TIME_SET_OUTCOME_UNKNOWN")
+
+    async def test_repeat_rule_creation_pause_resume_and_end_preserves_instances(self):
+        self.enable("recurrence")
+        task = self.desktop.add_task(project="WORK", notes="- [ ] Review SSO")
+        repeat = {
+            "task_id": task["id"], "request_id": "weekly-a",
+            "schedule": {"quick_setting": "CUSTOM", "repeat_cycle": "WEEKLY", "repeat_every": 2,
+                         "weekdays": ["thursday", "tuesday"], "start_date": "2026-12-03",
+                         "repeat_until_day": "2027-01-28"},
+        }
+        async with self.mcp_session() as (session, rest):
+            created = await session.call_tool("create_repeat_rule", repeat)
+            self.assertFalse(created.is_error, created.content)
+            assert created.structured_content is not None
+            rule = created.structured_content
+            self.assertEqual(rule["repeat_every"], 2)
+            self.assertTrue(rule["thursday"] and rule["tuesday"])
+            self.assertFalse(rule["wednesday"])
+            rule_id = rule["id"]
+            reversed_days = {**repeat, "schedule": {**repeat["schedule"], "weekdays": ["tuesday", "thursday"]}}
+            replay = await rest.post("/repeat-rules", json=reversed_days)
+            self.assertEqual(replay.json()["id"], rule_id)
+            path = f"/repeat-rules/{rule_id}"
+            bad = await rest.patch(path, json={"start_date": "2026-12-04"})
+            self.assertEqual(bad.status_code, 422)
+            paused = await rest.patch(path, json={"is_paused": True})
+            self.assertTrue(paused.json()["is_paused"])
+            listed = await rest.get("/repeat-rules", params={"project_id": "WORK"})
+            self.assertEqual([item["id"] for item in listed.json()], [rule_id])
+            self.assertTrue(listed.json()[0]["is_paused"])
+            self.desktop.repeat_response_omits_pause_state = True
+            unconfirmed = await rest.patch(path, json={"is_paused": False})
+            self.assertEqual(unconfirmed.status_code, 502)
+            self.assertTrue(unconfirmed.json()["error"]["outcome_unknown"])
+            self.desktop.repeat_response_omits_pause_state = False
+            resumed = await session.call_tool("update_repeat_rule", {
+                "rule_id": rule_id, "changes": {"is_paused": False, "repeat_until_day": None},
+            })
+            self.assertFalse(resumed.is_error, resumed.content)
+            assert resumed.structured_content is not None
+            self.assertFalse(resumed.structured_content["is_paused"])
+            self.assertIsNone(resumed.structured_content["repeat_until_day"])
+            instance = self.desktop.add_task("Generated", notes="- [x] Review")
+            instance["repeatCfgId"] = rule_id
+            ended = await session.call_tool("end_repeat_rule", {"rule_id": rule_id})
+            self.assertEqual(ended.structured_content, {"id": rule_id, "deleted": True})
+            for saved in (task, instance):
+                readback = await rest.get(f"/tasks/{saved['id']}")
+                self.assertEqual(readback.json()["notes"], saved["notes"])
+            self.assertEqual((await rest.get("/repeat-rules")).json(), [])
+            self.assertEqual(self.desktop.writes.count(("POST", "task-repeat-cfgs")), 1)
+
+    async def test_time_write_without_saved_bucket_is_unconfirmed(self):
+        self.enable("manual_time")
+        self.desktop.time_response_omits_buckets = True
+        task_id = self.desktop.add_task()["id"]
+        path = f"/tasks/{task_id}/time"
+        day = "2026-12-01"
+        command = {"day": day, "duration_ms": 1000, "request_id": "missing-bucket"}
+        async with self.bridge() as (_, rest):
+            for _ in range(2):
+                added = await rest.post(path, json=command)
+                self.assertEqual(added.json()["error"]["code"], "TIME_LOG_OUTCOME_UNKNOWN")
+            corrected = await rest.put(path, json={"day": day, "duration_ms": 2000})
+            self.assertEqual(corrected.json()["error"]["code"], "TIME_SET_OUTCOME_UNKNOWN")
+            observed = await rest.get(path, params={"day": day})
+            self.assertEqual(observed.json()["day_total_ms"], 2000)
+        self.assertEqual(self.desktop.writes, [("POST", f"tasks/{task_id}/time"), ("PUT", f"tasks/{task_id}/time")])
+
+    async def test_recurrence_version_and_unknown_create_are_distinct_from_missing_rule(self):
+        self.enable("recurrence")
+        task = self.desktop.add_task()
+        command = {"task_id": task["id"], "request_id": "uncertain-repeat"}
+        async with self.bridge() as (_, rest):
+            self.desktop.recurrence_available = False
+            for method, path, data in (
+                ("GET", "/repeat-rules", None), ("POST", "/repeat-rules", command),
+                ("PATCH", "/repeat-rules/rule-1", {"is_paused": True}), ("DELETE", "/repeat-rules/rule-1", None),
+            ):
+                unavailable = await rest.request(method, path, json=data)
+                self.assertEqual(unavailable.json()["error"]["code"], "DESKTOP_FEATURE_UNAVAILABLE")
+            self.desktop.recurrence_available = True
+            missing = await rest.patch("/repeat-rules/missing", json={"is_paused": True})
+            self.assertEqual(missing.json()["error"]["code"], "REPEAT_RULE_NOT_FOUND")
+            self.desktop.repeat_create_loses_response = True
+            unknown = await rest.post("/repeat-rules", json=command)
+            self.assertEqual(unknown.json()["error"]["code"], "REPEAT_CREATE_OUTCOME_UNKNOWN")
+        self.desktop.repeat_create_loses_response = False
+        async with self.bridge() as (_, rest):
+            retry = await rest.post("/repeat-rules", json=command)
+            self.assertEqual(retry.json()["error"]["code"], "REPEAT_CREATE_OUTCOME_UNKNOWN")
+            listed = await rest.get("/repeat-rules")
+            self.assertEqual([rule["id"] for rule in listed.json()], [task["repeatCfgId"]])
+            self.assertEqual(self.desktop.writes.count(("POST", "task-repeat-cfgs")), 2)
 
     async def test_planning_reads_tags_today_archive_and_paging(self):
         self.desktop.today = "2026-12-01"
@@ -315,6 +632,15 @@ class WorkSessionsTest(IsolatedAsyncioTestCase):
                 ("PATCH", f"/tasks/{task_id}", {"planned_day": "2026-12-02"}),
                 ("PUT", f"/tasks/{task_id}/done", {"is_done": True}),
                 ("POST", "/work/start", {"task_id": task_id}),
+                ("POST", f"/tasks/{task_id}/archive", None),
+                ("POST", f"/tasks/{task_id}/restore", None),
+                ("POST", f"/tasks/{task_id}/time", {"day": "2026-12-01", "duration_ms": 1000, "request_id": "denied"}),
+                ("PUT", f"/tasks/{task_id}/time", {"day": "2026-12-01", "duration_ms": 0}),
+                ("GET", f"/tasks/{task_id}/time?day=2026-12-01", None),
+                ("GET", "/repeat-rules", None),
+                ("POST", "/repeat-rules", {"task_id": task_id, "request_id": "denied"}),
+                ("PATCH", "/repeat-rules/rule-1", {"is_paused": True}),
+                ("DELETE", "/repeat-rules/rule-1", None),
             ):
                 result = await rest.request(method, path, json=data)
                 self.assertEqual(result.status_code, 403, result.text)
