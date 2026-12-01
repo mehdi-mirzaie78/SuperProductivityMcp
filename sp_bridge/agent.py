@@ -134,7 +134,10 @@ def create_mcp(workflow: Callable[[], Workflow], profile: Profile, *, task_only:
     if timers:
         task_guidance += TASK_TIMERS
     if profile.allows("archive"):
-        task_guidance += "\nArchive or restore the selected top-level task with its subtasks. Use source=archived to find archived tasks.\n"
+        task_guidance += (
+            "\nArchive or restore the selected top-level task with its subtasks. Use source=archived to find archived tasks. "
+            "If a local timer blocks archiving, report the conflict and leave the timer running.\n"
+        )
     if profile.allows("manual_time"):
         task_guidance += "\nResolve time logging dates using Desktop's logical day. Use log_time to add time with a stable request ID, and set_day_time to correct a day's total. Read the current bucket after an uncertain write.\n"
     if profile.allows("recurrence"):
@@ -259,7 +262,10 @@ def create_mcp(workflow: Callable[[], Workflow], profile: Profile, *, task_only:
     if profile.allows("archive"):
         @server.tool()
         async def archive_task(task_id: Identifier) -> ArchiveResult:
-            """Archive a top-level task and its subtasks. A repeated call confirms the existing archive state."""
+            """Archive a top-level task and its subtasks when the local timer is idle.
+
+            An active local timer blocks new archive writes. A repeated call can confirm the existing archive state.
+            """
             return await _invoke(workflow().set_archived(task_id, True))
 
         @server.tool()

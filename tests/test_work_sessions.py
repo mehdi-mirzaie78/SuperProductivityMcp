@@ -33,6 +33,7 @@ class DesktopSimulation:
         self.reject_start = False
         self.ignore_timer_writes = False
         self.status_delay = 0.0
+        self.status_unavailable = False
         self.archived_projects: set[str] = set()
         self.archived_tasks: set[str] = set()
         self.archive_ignores_children = False
@@ -130,6 +131,8 @@ class DesktopSimulation:
             self.writes.append((request.method, path))
 
         if path == "status":
+            if self.status_unavailable:
+                return self.error("APP_NOT_READY", 503)
             status = {"currentTaskId": self.current, "trackingOnOtherDevice": self.remote}
             if self.today is not None:
                 status["todayStr"] = self.today
@@ -200,6 +203,8 @@ class DesktopSimulation:
                 if not self.archive_ignores_children:
                     task_ids.extend(task["subTaskIds"])
                 if archive:
+                    # Desktop v20.2.0 clears its local timer on any archive event.
+                    self.current = None
                     self.archived_tasks.update(task_ids)
                 else:
                     self.archived_tasks.difference_update(task_ids)
@@ -321,6 +326,82 @@ class WorkSessionsTest(IsolatedAsyncioTestCase):
                 self.assertTrue(restored_hidden.json()["hidden_by_archived_project"])
                 self.assertFalse(restored_hidden.json()["archived"])
             self.assertEqual(self.desktop.writes.count(("POST", f"tasks/{hidden['id']}/restore")), 1)
+
+    async def test_archive_refuses_to_interrupt_an_active_local_timer(self):
+        self.enable("archive")
+        tracked_id = self.desktop.add_task("Currently tracked")["id"]
+        other_id = self.desktop.add_task("Archive candidate")["id"]
+        self.desktop.current = tracked_id
+
+        async with self.mcp_session() as (session, rest):
+            for target_id in (tracked_id, other_id):
+                with self.subTest(task_id=target_id):
+                    result = await session.call_tool("archive_task", {"task_id": target_id})
+                    self.assertTrue(result.is_error, result.content)
+                    message = result.content[0]
+                    assert isinstance(message, TextContent)
+                    self.assertIn("LOCAL_TIMER_ACTIVE", message.text)
+                    self.assertRegex(message.text, rf'"active_task_id":\s*"{tracked_id}"')
+
+                    response = await rest.post(f"/tasks/{target_id}/archive")
+                    self.assertEqual(response.status_code, 409)
+                    error = response.json()["error"]
+                    self.assertEqual(error["code"], "LOCAL_TIMER_ACTIVE")
+                    self.assertEqual(error["active_task_id"], tracked_id)
+
+            status = await session.call_tool("get_status", {})
+            self.assertFalse(status.is_error, status.content)
+            assert status.structured_content is not None
+            self.assertEqual(status.structured_content["current_task_id"], tracked_id)
+
+        self.assertEqual(self.desktop.writes, [])
+        self.assertEqual(self.desktop.archived_tasks, set())
+
+    async def test_archive_requires_a_successful_timer_status_read(self):
+        self.enable("archive")
+        task_id = self.desktop.add_task()["id"]
+        self.desktop.status_unavailable = True
+        path = f"/tasks/{task_id}/archive"
+
+        async with self.bridge() as (_, rest):
+            failed = await rest.post(path)
+            self.assertEqual(failed.status_code, 503)
+            self.assertEqual(failed.json()["error"]["code"], "DESKTOP_NOT_READY")
+            self.assertEqual(self.desktop.writes, [])
+            self.assertEqual(self.desktop.archived_tasks, set())
+
+            self.desktop.status_unavailable = False
+            archived = await rest.post(path)
+            self.assertEqual(archived.status_code, 200)
+            self.assertTrue(archived.json()["archived"])
+        self.assertEqual(self.desktop.writes, [("POST", f"tasks/{task_id}/archive")])
+
+    async def test_remote_only_archive_and_local_timer_restore_and_readback(self):
+        self.enable("archive")
+        target_id = self.desktop.add_task("Archive candidate")["id"]
+        tracked_id = self.desktop.add_task("Tracked separately")["id"]
+        self.desktop.remote = {"taskId": tracked_id, "deviceLabel": "Browser"}
+        path = f"/tasks/{target_id}"
+
+        async with self.bridge() as (_, rest):
+            archived = await rest.post(f"{path}/archive")
+            self.assertEqual(archived.status_code, 200)
+            self.assertTrue(archived.json()["archived"])
+            self.assertEqual(self.desktop.remote["taskId"], tracked_id)
+
+            self.desktop.remote = None
+            self.desktop.current = tracked_id
+            repeated = await rest.post(f"{path}/archive")
+            self.assertEqual(repeated.status_code, 200)
+            self.assertEqual(repeated.json(), archived.json())
+            restored = await rest.post(f"{path}/restore")
+            self.assertEqual(restored.status_code, 200)
+            self.assertFalse(restored.json()["archived"])
+
+        self.assertEqual(self.desktop.current, tracked_id)
+        self.assertEqual(self.desktop.writes, [
+            ("POST", f"tasks/{target_id}/archive"), ("POST", f"tasks/{target_id}/restore"),
+        ])
 
     async def test_archive_reports_unconfirmed_children_even_on_retry(self):
         self.enable("archive")

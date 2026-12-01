@@ -91,6 +91,7 @@ As a user, I want the assistant to produce a useful work log from what I actuall
 
 - **12.1** WHERE archiving is enabled, the bridge SHALL archive and restore top-level tasks using Desktop's native routes and return the observed state. The assistant SHALL disclose that these operations include children. A child-only request SHALL return an actionable error.
 - **12.2** Repeating a completed archive or restore request SHALL be harmless. IF Desktop cannot confirm the resulting state, THEN the bridge SHALL report uncertainty. The bridge SHALL keep existing active-only mutation guards and exclude task deletion from this feature.
+- **12.3** IF Desktop reports an active local timer before an archive write, THEN the bridge SHALL return a conflict with the tracked task ID and SHALL leave the archive and timer state untouched. IF the status read fails, THEN the bridge SHALL return the read error before issuing an archive write. An archived task can still be verified without issuing a write. Restore SHALL remain available during tracking. An archive write SHALL remain available when tracking is remote-only.
 
 ## 13. Log time and configure recurrence
 

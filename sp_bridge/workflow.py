@@ -209,6 +209,14 @@ class Workflow:
                 target, task, saved = "all", hidden_task, hidden_task
             self._require_top_level_archive(task)
             if saved is None:
+                if archived:
+                    status = await self.desktop.status()
+                    if status.current_task_id is not None:
+                        raise BridgeError(
+                            409, "LOCAL_TIMER_ACTIVE",
+                            "Archive is blocked while a local timer is active. Retry after tracking ends.",
+                            task_id=task_id, active_task_id=status.current_task_id,
+                        )
                 try:
                     await self.desktop.archive_tree(task_id, archived)
                 except BridgeError as error:
