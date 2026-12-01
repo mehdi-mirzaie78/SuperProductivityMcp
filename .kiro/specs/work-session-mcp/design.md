@@ -24,7 +24,7 @@ FastAPI and the MCP Python SDK share one workflow service in a single local proc
 | `GET /projects` | `list_projects` | Find an active project ID |
 | `GET /tasks` | `list_tasks` | Search active tasks, optional project and completed filters |
 | `POST /tasks` | `create_task` | Create a task in a project or under a parent |
-| `GET /tasks/{task_id}` | `get_task` | Read title, notes and duration for a selected task |
+| `GET /tasks/{task_id}` | `get_task` | Read title, notes, duration and an opt-in issue link for a selected task |
 | `PATCH /tasks/{task_id}` | `update_task` | Set title, notes or both |
 | `PUT /tasks/{task_id}/done` | `set_task_done` | Set completion or reopen with an explicit boolean |
 | `PUT /tasks/{task_id}/time` | `set_task_time_spent`, `set_day_time` | Set or clear the total for one date |
@@ -72,6 +72,8 @@ Child creation validates an active top-level parent and sends `parentId` in the 
 `start_timer` and `stop_timer` take a task ID and return the same `Status` model as `get_status`. They use the shared native timer workflow and mutation lock. A start that finds the same task running remotely returns its SuperSync presence alongside the local `current_task_id`. Other remote presence blocks startup. A stop matches the selected task ID against the current local timer, which also lets it stop a task hidden from the active task list. When the selected task is running on another device, the user can stop it via Super Productivity's live-tracking indicator. [Desktop task control](https://super-productivity.com/docs/reference/api/#task-control-endpoints) · [SuperSync tracking presence](https://super-productivity.com/docs/reference/sync-integration-comparison/)
 
 ## Planning and archive tools
+
+`get_task` and the matching REST route forward `include=issueUrl` to Desktop's task-detail endpoint only when `include_issue_url` is true. The adapter maps the returned link to `issue_url` and omits the field when Desktop supplies no link. Archive-aware reads use the collection endpoint to validate the requested source before requesting the link. If Desktop can list an archived task but returns `TASK_NOT_FOUND` on the detail endpoint, the bridge returns the archived task without a link. [Desktop task detail API](https://super-productivity.com/docs/reference/api/#task-endpoints)
 
 Extend the existing FastAPI and MCP contracts together. Add `list_tags` over `GET /tags` and extend `list_tasks` with `tag_id`, `today_only`, and `source`. Desktop uses `tagId=TODAY`, so reject a simultaneous tag filter and `today_only` until the bridge supports an intersection. Keep existing filters, paging defaults, and compact search results. Add planning metadata to task results and read `todayStr` from Desktop as `today_str` in `get_status`. Old payloads may omit added data. [Desktop task filters](https://super-productivity.com/docs/reference/api/#task-endpoints) · [Desktop task control](https://super-productivity.com/docs/reference/api/#task-control-endpoints)
 

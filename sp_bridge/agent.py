@@ -36,6 +36,7 @@ from .models import (
     Status,
     Summary,
     Task,
+    TaskDetail,
     TaskPage,
     TaskSource,
     Timestamp,
@@ -197,12 +198,16 @@ def create_mcp(workflow: Callable[[], Workflow], profile: Profile, *, task_only:
         return await _invoke(workflow().desktop.tags())
 
     @server.tool(annotations=read_only)
-    async def get_task(task_id: Identifier, source: TaskSource = "active") -> Task:
+    async def get_task(
+        task_id: Identifier, source: TaskSource = "active", include_issue_url: StrictBool = False,
+    ) -> TaskDetail:
         """Read task details including time_spent_on_day, a map from calendar dates to tracked milliseconds.
 
         Use source=archived or source=all to include archived tasks.
+        Set include_issue_url=true to request the linked issue's URL. Desktop may contact the issue provider
+        and can return the task without a link.
         """
-        return await _invoke(workflow().desktop.task(task_id, source))
+        return await _invoke(workflow().desktop.task(task_id, source, include_issue_url=include_issue_url))
 
     async def create_basic_task(
         title: Title, request_id: Identifier, notes: Notes | None = None, project_id: Identifier | None = None,

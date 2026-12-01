@@ -44,6 +44,8 @@ class DesktopSimulation:
         self.time_loses_response = False
         self.time_response_omits_buckets = False
         self.time_available = True
+        self.issue_urls: dict[str, str] = {}
+        self.issue_url_lookups: list[str] = []
         self.focus: dict | None = {"mode": "Flowtime", "cycle": 1, "isSessionDone": False, "timer": None}
         self.create_ignores_planning = False
         self.repeat_rules: dict[str, dict] = {}
@@ -153,6 +155,7 @@ class DesktopSimulation:
         if path.split("/")[0] == "task-repeat-cfgs":
             return await self.repeat(request, path)
         if path == "tasks" and request.method == "GET":
+            assert "include" not in request.query_params
             query = request.query_params.get("query", "").lower()
             project = request.query_params.get("projectId")
             include_done = request.query_params.get("includeDone") == "true"
@@ -243,11 +246,16 @@ class DesktopSimulation:
                     self.current = task["id"]
                 return self.ok({"currentTaskId": task["id"]})
             if len(parts) == 2 and request.method == "GET":
-                assert request.query_params.get("source") == "active"
-                if task["projectId"] in self.archived_projects or (
+                source = request.query_params["source"]
+                if (source == "active" and task["projectId"] in self.archived_projects) or (
                     task["id"] in self.archived_tasks and task["id"] not in self.also_active
                 ):
                     return self.error("TASK_NOT_FOUND", 404)
+                if "include" in request.query_params:
+                    assert request.query_params["include"] == "issueUrl"
+                    self.issue_url_lookups.append(task["id"])
+                    if task["id"] in self.issue_urls:
+                        return self.ok({**task, "issueUrl": self.issue_urls[task["id"]]})
                 return self.ok(task)
             if len(parts) == 2 and request.method == "PATCH":
                 body = await request.json()
@@ -720,6 +728,73 @@ class WorkSessionsTest(IsolatedAsyncioTestCase):
             self.assertEqual([task["id"] for task in combined.json()["tasks"]], [archived_id])
             self.assertEqual((await rest.get(f"/tasks/{hidden['id']}", params={"source": "archived"})).status_code, 404)
             self.assertEqual((await rest.get(f"/tasks/{hidden['id']}", params={"source": "all"})).json()["id"], hidden["id"])
+
+    async def test_get_task_issue_link_is_opt_in_across_transports(self):
+        self.settings = replace(self.settings, profile=Profile(name="read-only", enabled_capabilities=()))
+        task_id = self.desktop.add_task(notes="Issue details")["id"]
+        unlinked_id = self.desktop.add_task()["id"]
+        link = "https://issues.example.test/browse/DEMO-1"
+        self.desktop.issue_urls[task_id] = link
+        self.desktop.tasks[task_id]["issueUrl"] = "https://issues.example.test/stale"
+        path = f"/tasks/{task_id}"
+
+        async with self.mcp_session() as (session, rest):
+            tools = {tool.name: tool for tool in (await session.list_tools()).tools}
+            tool = tools["get_task"]
+            self.assertIs(tool.input_schema["properties"]["include_issue_url"]["default"], False)
+            assert tool.output_schema is not None
+            self.assertIn("issue_url", tool.output_schema["properties"])
+            self.assertNotIn("issue_url", tool.output_schema["required"])
+
+            basic = await session.call_tool("get_task", {"task_id": task_id})
+            self.assertFalse(basic.is_error, basic.content)
+            assert basic.structured_content is not None
+            self.assertNotIn("issue_url", basic.structured_content)
+            self.assertEqual((await rest.get(path, params={"include_issue_url": "false"})).json(), basic.structured_content)
+            self.assertNotIn("issue_url", (await rest.get("/tasks")).json()["tasks"][0])
+            self.assertEqual(self.desktop.issue_url_lookups, [])
+
+            linked = await session.call_tool("get_task", {"task_id": task_id, "include_issue_url": True})
+            self.assertFalse(linked.is_error, linked.content)
+            self.assertEqual(linked.structured_content, {**basic.structured_content, "issue_url": link})
+            self.assertEqual((await rest.get(path, params={"include_issue_url": "true"})).json(), linked.structured_content)
+
+            unlinked = await session.call_tool("get_task", {"task_id": unlinked_id, "include_issue_url": True})
+            self.assertFalse(unlinked.is_error, unlinked.content)
+            assert unlinked.structured_content is not None
+            self.assertEqual(unlinked.structured_content["id"], unlinked_id)
+            self.assertNotIn("issue_url", unlinked.structured_content)
+        self.assertEqual(self.desktop.issue_url_lookups, [task_id, task_id, unlinked_id])
+        self.assertEqual(self.desktop.writes, [])
+
+    async def test_get_task_issue_link_preserves_archive_scope(self):
+        archived = self.desktop.add_task(notes="Saved in archive")["id"]
+        self.desktop.archived_tasks.add(archived)
+        hidden = self.desktop.add_task(project="ARCHIVED_PROJECT")["id"]
+        self.desktop.archived_projects.add("ARCHIVED_PROJECT")
+        link = "https://issues.example.test/browse/DEMO-2"
+        self.desktop.issue_urls.update({hidden: link, archived: link})
+        self.desktop.tasks[archived]["issueUrl"] = "https://issues.example.test/stale"
+        options = {"include_issue_url": "true"}
+
+        async with self.bridge() as (_, rest):
+            missing = await rest.get("/tasks/missing", params=options)
+            self.assertEqual(missing.json()["error"]["code"], "TASK_NOT_FOUND")
+            self.assertEqual((await rest.get(f"/tasks/{hidden}", params=options)).status_code, 404)
+            wrong_source = await rest.get(f"/tasks/{hidden}", params={**options, "source": "archived"})
+            self.assertEqual(wrong_source.status_code, 404)
+            self.assertEqual(self.desktop.issue_url_lookups, [])
+
+            for source in ("archived", "all"):
+                result = await rest.get(f"/tasks/{archived}", params={**options, "source": source})
+                self.assertEqual(result.status_code, 200, result.text)
+                self.assertEqual(result.json()["notes"], "Saved in archive")
+                self.assertNotIn("issue_url", result.json())
+            result = await rest.get(f"/tasks/{hidden}", params={**options, "source": "all"})
+            self.assertEqual(result.status_code, 200, result.text)
+            self.assertEqual(result.json()["issue_url"], link)
+        self.assertEqual(self.desktop.issue_url_lookups, [hidden])
+        self.assertEqual(self.desktop.writes, [])
 
     async def test_planning_updates_clear_and_preserve_fields_across_transports(self):
         profile = Profile(name="planning-only", enabled_capabilities=("planning_write",))

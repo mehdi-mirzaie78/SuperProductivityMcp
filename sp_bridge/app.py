@@ -41,6 +41,7 @@ from .models import (
     StartResult,
     Status,
     Task,
+    TaskDetail,
     TaskPage,
     TaskSource,
     UpdateInput,
@@ -164,8 +165,10 @@ def create_app(
         return await workflow().create_task(command)
 
     @api.get("/tasks/{task_id}")
-    async def get_task(task_id: Identifier, source: TaskSource = "active") -> Task:
-        return await workflow().desktop.task(task_id, source)
+    async def get_task(
+        task_id: Identifier, source: TaskSource = "active", include_issue_url: bool = False,
+    ) -> TaskDetail:
+        return await workflow().desktop.task(task_id, source, include_issue_url=include_issue_url)
 
     @api.patch("/tasks/{task_id}")
     async def update_task(task_id: Identifier, command: UpdateInput) -> Task:

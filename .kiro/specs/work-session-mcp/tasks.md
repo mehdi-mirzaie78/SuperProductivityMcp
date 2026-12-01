@@ -28,5 +28,6 @@
 - [x] **26.** Expose date-specific time replacement in the Persian checklist profile. Covers 13.3–13.4. Verify stdio discovery, task readback, repeats, clearing, preserved fields and timer state, and Desktop errors with fixtures.
 - [x] **27.** Expose read-only Focus Mode state. Covers 15.1. Verify MCP and authenticated REST reads, native timer states, and version and payload errors.
 - [x] **28.** Accept planning fields during task creation. Covers 10.5. Verify native field persistence, profile gates, the saved task ID on a response mismatch, prior request compatibility, and retry behavior.
+- [x] **29.** Add opt-in issue links to task detail reads. Covers 1.4. Verify MCP discovery, REST and MCP responses, missing links, and archive filtering with the simulated Desktop API.
 
 The tests cover the v20.2 desktop contract simulation, CLI setup, and MCP discovery. Previous smoke tests verified the installed command outside the checkout, saved-token reuse, generated config, and the Uvicorn listener. The live task-only test verified creation, retry reuse, search, full notes retrieval, and title and notes polishing on one open Inbox task. Desktop reported zero tracked time on the task and the same timer state before and after. Chrome did not expose a targetable app window, so browser readback remains open.

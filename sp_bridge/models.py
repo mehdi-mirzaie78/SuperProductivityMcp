@@ -7,9 +7,11 @@ from pydantic import (
     BaseModel,
     ConfigDict,
     Field,
+    SerializerFunctionWrapHandler,
     Strict,
     StrictBool,
     StringConstraints,
+    model_serializer,
     model_validator,
 )
 
@@ -217,6 +219,17 @@ class Task(TaskSummary):
     time_spent_on_day: dict[str, Annotated[int, Field(ge=0)]] = Field(
         default_factory=dict, validation_alias="timeSpentOnDay",
     )
+
+
+class TaskDetail(Task):
+    issue_url: str | None = Field(default=None, validation_alias="issueUrl")
+
+    @model_serializer(mode="wrap")
+    def serialize_detail(self, handler: SerializerFunctionWrapHandler):
+        data = handler(self)
+        if self.issue_url is None:
+            data.pop("issue_url", None)
+        return data
 
 
 class RepeatRule(DesktopData):

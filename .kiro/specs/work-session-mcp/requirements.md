@@ -11,6 +11,7 @@ As a user, I want the assistant to identify the intended task or project before 
 - **1.1** The bridge SHALL search active tasks by title, return stable IDs, and fetch details for a task by its ID.
 - **1.2** The bridge SHALL list projects available for assignment. The assistant SHALL ask the user to choose if the intended task or project is ambiguous.
 - **1.3** The bridge SHALL report the current desktop task ID and any known SuperSync tracking on another device.
+- **1.4** WHEN `get_task` receives `include_issue_url=true`, the bridge SHALL request the provider link from Desktop and return it as `issue_url` when available. A missing link SHALL leave the task readable. Ordinary task reads SHALL omit the issue lookup and preserve source filtering.
 
 ## 2. Start and pause work
 

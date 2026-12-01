@@ -13,6 +13,7 @@ from .models import (
     RepeatRule,
     Status,
     Task,
+    TaskDetail,
     TaskSource,
     TaskSummary,
 )
@@ -67,17 +68,38 @@ class Desktop:
             params["tagId"] = tag_id
         return await self._request("GET", "/tasks", list[TaskSummary], params=params)
 
-    async def task(self, task_id: str, source: TaskSource = "active") -> Task:
-        if source != "active":
-            # The collection endpoint supports archived reads, including on Desktop v20.2.
-            tasks = await self._request("GET", "/tasks", list[Task], params={"source": source, "includeDone": True})
-            for task in tasks:
-                if task.id == task_id:
-                    return task
+    async def task(
+        self, task_id: str, source: TaskSource = "active", *, include_issue_url: bool = False,
+    ) -> TaskDetail:
+        if source == "active":
+            return await self._task_detail(task_id, source, include_issue_url)
+
+        # The collection endpoint supports archived reads, including on Desktop v20.2.
+        tasks = await self._request("GET", "/tasks", list[TaskDetail], params={"source": source, "includeDone": True})
+        task = next((task for task in tasks if task.id == task_id), None)
+        if task is None:
             raise BridgeError(404, "TASK_NOT_FOUND", f"The task was not found in source {source!r}.")
-        task = await self._request("GET", f"/tasks/{task_id}", Task, params={"source": "active"})
+        task.issue_url = None
+        if include_issue_url:
+            try:
+                detail = await self._task_detail(task_id, source, include_issue_url=True)
+            except BridgeError as error:
+                # Desktop can list an archived task without serving its individual details.
+                if error.detail.code != "TASK_NOT_FOUND":
+                    raise
+            else:
+                task.issue_url = detail.issue_url
+        return task
+
+    async def _task_detail(self, task_id: str, source: TaskSource, include_issue_url: bool) -> TaskDetail:
+        params: dict[str, str] = {"source": source}
+        if include_issue_url:
+            params["include"] = "issueUrl"
+        task = await self._request("GET", f"/tasks/{task_id}", TaskDetail, params=params)
         if task.id != task_id:
             raise invalid_response()
+        if not include_issue_url:
+            task.issue_url = None
         return task
 
     async def archive_tree(self, task_id: str, archived: bool) -> None:
