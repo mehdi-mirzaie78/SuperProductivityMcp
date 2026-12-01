@@ -1,0 +1,19 @@
+{
+  "schema_version": 1,
+  "name": "persian-checklist",
+  "task_language": "fa",
+  "technical_terms_language": "en",
+  "notes_format": "checklist",
+  "default_project_id": null,
+  "enabled_capabilities": ["tasks_write", "timers"],
+  "drafting_guidance": [
+    "Write task titles and notes in Persian even when the brief is in English. Keep technical terms and acronyms such as SSO, API, Session, and Access Token in English. Preserve the spelling and case of identifiers, commands, filenames, and URLs.",
+    "Keep a supplied exact title when it follows the language rule. Otherwise draft a concise title that names the work and its scope.",
+    "Use one actionable checkbox per line. Use - [ ] for new work and - [x] for confirmed or previously checked work. Keep relevant context and links inside the checkbox items.",
+    "When polishing notes, preserve the facts, checked state and links. For a title-only edit, keep the existing description."
+  ],
+  "example": {
+    "title": "یکپارچه‌سازی ورود با SSO و مدیریت Session دستیار هوشمند",
+    "notes": "- [ ] پیاده‌سازی ورود با SSO\n- [ ] بررسی ایجاد Session پس از ورود موفق\n- [ ] آزمایش انقضای Access Token و پایان Session"
+  }
+}
