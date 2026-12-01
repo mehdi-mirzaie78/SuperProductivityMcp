@@ -1,0 +1,12 @@
+services:
+  bridge:
+    build: .
+    network_mode: host
+    environment:
+      SP_API_TOKEN: ${SP_API_TOKEN:?Set SP_API_TOKEN in .env}
+      SP_BRIDGE_TOKEN: ${SP_BRIDGE_TOKEN:?Set SP_BRIDGE_TOKEN in .env}
+    volumes:
+      - bridge-data:/data
+
+volumes:
+  bridge-data:

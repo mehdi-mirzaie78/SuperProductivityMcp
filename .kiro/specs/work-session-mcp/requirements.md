@@ -97,3 +97,8 @@ As a user, I want the assistant to produce a useful work log from what I actuall
 
 - **13.1** WHERE manual time logging is enabled, the bridge SHALL read the recorded total for a calendar day, add time to that day, or explicitly set its total. It SHALL return the recorded day and task totals and preserve native timer state. Additive requests SHALL require a request ID. IF the outcome is uncertain, THEN a retry SHALL avoid adding time again and provide recovery guidance.
 - **13.2** WHERE recurrence is enabled and supported, the bridge SHALL list repeat configurations and allow creating, changing, pausing, resuming and ending a schedule. Ending recurrence SHALL preserve generated tasks. The bridge SHALL surface unsupported Desktop versions and ambiguous write outcomes without reporting success or blindly replaying a create.
+
+## 14. Run the HTTP bridge in Docker
+
+- **14.1** WHERE Docker host networking can reach Desktop on loopback, the project SHALL provide an optional Linux container that runs the existing HTTP MCP and REST server on the same host as Desktop. The server SHALL use its loopback listener and existing authentication.
+- **14.2** The image SHALL install dependencies from `uv.lock` and receive tokens at runtime. The Compose deployment SHALL store profiles and the request journal in a named volume that survives container replacement.

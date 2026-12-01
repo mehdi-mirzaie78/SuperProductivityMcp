@@ -1,0 +1,7 @@
+**
+!pyproject.toml
+!uv.lock
+!sp_bridge/
+!sp_bridge/**
+sp_bridge/**/__pycache__/
+sp_bridge/**/*.py[cod]

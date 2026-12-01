@@ -120,6 +120,22 @@ super-productivity-mcp serve
 
 Connect Streamable HTTP MCP to `http://127.0.0.1:8765/mcp`. Send `Authorization: Bearer <token>` using the `bridge_token` from `settings.json` or the value of `SP_BRIDGE_TOKEN` if set. `SP_API_TOKEN` overrides the Desktop token the bridge uses to connect to Super Productivity. `/health` checks the bridge process, authenticated `/status` checks the Desktop connection, and `/openapi.json` describes REST routes. Plain `stdio` and HTTP can also expose `start_work`, `pause_work`, and `finish_work` when the profile enables task writes and timers.
 
+### Run HTTP mode with Docker
+
+Docker is useful when you want a packaged HTTP service. For Codex or Hermes on your Windows computer, the [native stdio setup](#quick-start-on-windows) is simpler.
+
+1. Keep Super Productivity Desktop running with its local REST API enabled. Run Docker on that computer. Use Linux Docker Engine with host networking, or Docker Desktop 4.34 or later in Linux container mode with **Settings → Resources → Network → Enable host networking** enabled. Host networking gives the container access to Desktop on loopback. [Docker host networking](https://docs.docker.com/engine/network/drivers/host/)
+2. If `.env` is missing, copy `.env.example` to `.env`. Set `SP_API_TOKEN` to the Desktop REST access token and `SP_BRIDGE_TOKEN` to a separate random URL-safe token of at least 24 characters. Keep `.env` private.
+3. From the repository directory, start the service.
+
+```powershell
+docker compose up --build -d
+```
+
+Once the container is ready, check `http://127.0.0.1:8765/health` in your browser or with `Invoke-RestMethod` in PowerShell. An `ok` status confirms the bridge is running. Connect your HTTP MCP client to `http://127.0.0.1:8765/mcp` with `SP_BRIDGE_TOKEN` as its bearer token. If startup fails, check `docker compose logs bridge` and confirm that Docker host networking can reach Desktop. [Docker Compose command reference](https://docs.docker.com/reference/cli/docker/compose/)
+
+The `bridge-data` volume starts with a fresh profile selection and keeps the container’s profiles and request journal across rebuilds and `docker compose down`. To see the bundled profiles, run `docker compose exec bridge super-productivity-mcp profile list`. The native installation has its own journal, so finish outstanding retries in the installation that received them.
+
 ## Development
 
 See [AGENTS.md](AGENTS.md) for contributor guidance and the [Kiro spec](.kiro/specs/work-session-mcp/requirements.md) for the bridge’s behavior. Run the integration suite with `uv run --locked python -m unittest discover -s tests -v`. It uses fake credentials, a simulated Desktop API, and temporary SQLite state.
