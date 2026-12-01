@@ -1,11 +1,13 @@
 import re
-from typing import Annotated, Self
+from datetime import date
+from typing import Annotated, Literal, Self
 
 from pydantic import (
     AfterValidator,
     BaseModel,
     ConfigDict,
     Field,
+    Strict,
     StrictBool,
     StringConstraints,
     model_validator,
@@ -27,7 +29,27 @@ def validate_checklist(notes: str) -> str:
     return notes
 
 
-ChecklistNotes = Annotated[Notes, AfterValidator(validate_checklist)]
+def validate_calendar_day(value: str) -> str:
+    date.fromisoformat(value)
+    return value
+
+
+CalendarDay = Annotated[
+    str, StringConstraints(pattern=r"^[0-9]{4}-[0-9]{2}-[0-9]{2}$"), AfterValidator(validate_calendar_day),
+]
+Timestamp = Annotated[int, Strict(), Field(gt=0, le=8_640_000_000_000_000)]
+Estimate = Annotated[int, Strict(), Field(ge=0)]
+TaskSource = Literal["active", "archived", "all"]
+ClearPlanningField = Literal["planned_day", "planned_at_ms", "deadline_day", "deadline_at_ms"]
+PLANNING_FIELDS = {
+    "project_id": "projectId",
+    "tag_ids": "tagIds",
+    "planned_day": "dueDay",
+    "planned_at_ms": "dueWithTime",
+    "deadline_day": "deadlineDay",
+    "deadline_at_ms": "deadlineWithTime",
+    "estimate_ms": "timeEstimate",
+}
 
 
 class Input(BaseModel):
@@ -37,7 +59,7 @@ class Input(BaseModel):
 class CreateInput(Input):
     title: Title
     request_id: Identifier
-    notes: ChecklistNotes
+    notes: Notes | None = None
     project_id: Identifier | None = None
     parent_task_id: Identifier | None = None
 
@@ -81,12 +103,27 @@ class FinishInput(Input):
 
 class UpdateInput(Input):
     title: Title | None = None
-    notes: ChecklistNotes | None = None
+    notes: Notes | None = None
+    project_id: Identifier | None = None
+    tag_ids: list[Identifier] | None = None
+    planned_day: CalendarDay | None = None
+    planned_at_ms: Timestamp | None = None
+    deadline_day: CalendarDay | None = None
+    deadline_at_ms: Timestamp | None = None
+    estimate_ms: Estimate | None = None
+    allow_series_move: StrictBool = False
 
     @model_validator(mode="after")
     def require_change(self) -> Self:
-        if self.title is None and self.notes is None:
-            raise ValueError("Supply a title or notes to update.")
+        for name in ("project_id", "tag_ids", "estimate_ms"):
+            if name in self.model_fields_set and getattr(self, name) is None:
+                raise ValueError(f"{name} cannot be null. Use [] to clear tags or 0 to clear an estimate.")
+        if self.planned_day is not None and self.planned_at_ms is not None:
+            raise ValueError("Supply a planned day or a scheduled time for the task.")
+        if self.deadline_day is not None and self.deadline_at_ms is not None:
+            raise ValueError("Supply a deadline day or a deadline time for the task.")
+        if self.title is None and self.notes is None and not (self.model_fields_set & PLANNING_FIELDS.keys()):
+            raise ValueError("Supply at least one task field to update.")
         return self
 
 
@@ -101,6 +138,13 @@ class TaskSummary(DesktopData):
     is_done: bool = Field(validation_alias="isDone")
     project_id: Identifier | None = Field(default=None, validation_alias="projectId")
     time_spent_ms: int = Field(ge=0, validation_alias="timeSpent")
+    tag_ids: list[Identifier] | None = Field(default=None, validation_alias="tagIds")
+    planned_day: str | None = Field(default=None, validation_alias="dueDay")
+    planned_at_ms: int | None = Field(default=None, validation_alias="dueWithTime")
+    deadline_day: str | None = Field(default=None, validation_alias="deadlineDay")
+    deadline_at_ms: int | None = Field(default=None, validation_alias="deadlineWithTime")
+    estimate_ms: int | None = Field(default=None, validation_alias="timeEstimate")
+    repeat_config_id: Identifier | None = Field(default=None, validation_alias="repeatCfgId")
 
 
 class Task(TaskSummary):
@@ -122,6 +166,7 @@ class RemoteTracking(DesktopData):
 class Status(DesktopData):
     current_task_id: Identifier | None = Field(validation_alias="currentTaskId")
     tracking_on_other_device: RemoteTracking | None = Field(validation_alias="trackingOnOtherDevice")
+    today_str: CalendarDay | None = Field(default=None, validation_alias="todayStr")
 
 
 class TaskPage(BaseModel):

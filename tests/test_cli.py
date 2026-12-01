@@ -110,6 +110,63 @@ class CliTest(TestCase):
         self.assertIn("super-productivity-mcp setup", stderr)
         prompt.assert_not_called()
 
+    def test_new_install_gets_neutral_default_and_selection_survives_bootstrap(self):
+        self.assertIn("default (default)", self.run_cli("profile", "list")[1])
+        self.assertEqual(json.loads(self.run_cli("profile", "show")[1])["notes_format"], "markdown")
+        cli.write_json(self.settings_path, {"desktop_token": "fake-desktop-token"})
+        self.assertIn("default (default)", self.run_cli("profile", "list")[1])
+        self.assertEqual(self.run_cli("profile", "use", "persian-checklist")[0], 0)
+        self.assertIn("persian-checklist (default)", self.run_cli("profile", "list")[1])
+
+    def test_legacy_selection_and_cli_override_for_stdio_and_http(self):
+        self.config_dir.mkdir()
+        (self.config_dir / "creations.sqlite3").touch()
+        os.environ["SP_API_TOKEN"] = "fake-desktop-token"
+        with (
+            patch.object(cli, "serve_stdio", new_callable=AsyncMock) as stdio,
+            patch.object(cli, "check_connection", new_callable=AsyncMock),
+            patch.object(cli, "create_app") as app,
+            patch.object(cli.uvicorn, "run"),
+        ):
+            self.assertEqual(self.run_cli("stdio", "--task-only")[0], 0)
+            call = stdio.await_args
+            assert call is not None
+            self.assertEqual(call.args[0].profile.name, "persian-checklist")
+            self.assertEqual(self.run_cli("serve", "--profile", "default")[0], 0)
+            call = app.call_args
+            assert call is not None
+            self.assertEqual(call.args[0].profile.name, "default")
+            status, _, error = self.run_cli("stdio", "--profile", "missing")
+            self.assertEqual(status, 1)
+            self.assertIn("Unknown profile", error)
+        self.assertIn("persian-checklist (default)", self.run_cli("profile", "list")[1])
+
+    def test_portable_profile_export_and_import_round_trip(self):
+        cli.write_json(self.settings_path, {"desktop_token": "fake-desktop-token"})
+        path = self.config_dir.parent / "preset.json"
+        self.assertEqual(self.run_cli(
+            "profile", "edit", "persian-checklist", "--default-project-id", "WORK", "--enable", "planning_write",
+        )[0], 0)
+        self.assertEqual(self.run_cli("profile", "export", "persian-checklist", str(path))[0], 0)
+        exported = path.read_text(encoding="utf-8")
+        self.assertNotIn("fake-desktop-token", exported)
+        data = json.loads(exported)
+        self.assertIsNone(data["default_project_id"])
+        self.assertIn("planning_write", data["enabled_capabilities"])
+        self.assertEqual(self.run_cli("profile", "import", str(path))[0], 1)
+        data["name"] = "my-preset"
+        cli.write_json(path, data)
+        self.assertEqual(self.run_cli("profile", "import", str(path))[0], 0)
+        self.assertEqual(self.run_cli("profile", "use", "my-preset")[0], 0)
+        shown = self.run_cli("profile", "show")[1]
+        self.assertTrue(shown.isascii())
+        self.assertEqual(json.loads(shown), data)
+        self.assertEqual(self.run_cli(
+            "profile", "export", "persian-checklist", str(path), "--include-project-id",
+        )[0], 0)
+        self.assertEqual(cli.read_json(path)["default_project_id"], "WORK")
+        self.assertEqual(self.run_cli("profile", "export", "persian-checklist", str(self.settings_path))[0], 1)
+
 
 class InstalledStdioTest(IsolatedAsyncioTestCase):
     async def test_mcp_client_launches_from_outside_project(self):
@@ -128,12 +185,12 @@ class InstalledStdioTest(IsolatedAsyncioTestCase):
                 initialized = await session.initialize()
                 instructions = initialized.instructions
                 assert instructions is not None
-                self.assertIn("write task titles and checklist items in Persian", instructions)
-                self.assertIn("Keep technical terms and acronyms in English", instructions)
+                self.assertIn("Write task titles and notes in Persian", instructions)
+                self.assertIn("Keep technical terms and acronyms", instructions)
                 tools = {tool.name: tool for tool in (await session.list_tools()).tools}
                 self.assertEqual(set(tools), {
                     "get_status", "list_tasks", "list_projects", "get_task", "create_task", "update_task", "set_task_done",
-                    "start_timer", "stop_timer",
+                    "start_timer", "stop_timer", "list_tags",
                 })
                 self.assertEqual(set(tools["set_task_done"].input_schema["required"]), {"task_id", "is_done"})
                 for name in ("start_timer", "stop_timer"):
@@ -143,15 +200,18 @@ class InstalledStdioTest(IsolatedAsyncioTestCase):
                 self.assertIs(annotations.read_only_hint, True)
                 self.assertIs(annotations.open_world_hint, False)
                 create_task = tools["create_task"]
-                self.assertIn("notes", create_task.input_schema["required"])
+                self.assertIn("notes", create_task.input_schema["properties"])
                 self.assertIn("parent_task_id", create_task.input_schema["properties"])
                 description = create_task.description
                 assert description is not None
-                self.assertIn("technical terms in English", description)
+                self.assertIn("Access Token in English", description)
                 invalid = await session.call_tool("create_task", {
                     "title": "Checklist test", "notes": "A paragraph", "request_id": "invalid-checklist",
                 })
                 self.assertTrue(invalid.is_error)
+                self.assertTrue((await session.call_tool("create_task", {
+                    "title": "Checklist test", "request_id": "missing-checklist",
+                })).is_error)
                 message = invalid.content[0]
                 assert isinstance(message, TextContent)
                 self.assertIn("Markdown checklist", message.text)

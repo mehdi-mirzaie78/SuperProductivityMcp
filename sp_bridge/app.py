@@ -32,8 +32,10 @@ from .models import (
     Status,
     Task,
     TaskPage,
+    TaskSource,
     UpdateInput,
 )
+from .profiles import Profile, ProfileStore
 from .workflow import CreationJournal, Workflow
 
 
@@ -42,6 +44,7 @@ class Settings:
     desktop_token: str = field(repr=False)
     bridge_token: str = field(repr=False)
     journal_path: Path = Path(".bridge-state/creations.sqlite3")
+    profile: Profile | None = None
 
     @classmethod
     def from_environment(cls) -> "Settings":
@@ -65,18 +68,21 @@ def create_app(
     settings: Settings | None = None, *, desktop_transport: httpx.AsyncBaseTransport | None = None,
 ) -> FastAPI:
     settings = settings or Settings.from_environment()
+    profile = settings.profile or ProfileStore(
+        settings.journal_path.parent, legacy=settings.journal_path.exists(),
+    ).load()
 
     def workflow() -> Workflow:
         return app.state.workflow
 
-    mcp = create_mcp(workflow)
+    mcp = create_mcp(workflow, profile)
     mcp_app = mcp.streamable_http_app(stateless_http=True, json_response=True, max_request_body_size=65536)
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
         journal = CreationJournal(settings.journal_path)
         async with desktop_session(settings.desktop_token, transport=desktop_transport) as desktop, mcp.session_manager.run():
-            app.state.workflow = Workflow(desktop, journal)
+            app.state.workflow = Workflow(desktop, journal, profile)
             yield
 
     app = FastAPI(
@@ -124,21 +130,28 @@ def create_app(
     async def list_projects() -> list[Project]:
         return await workflow().desktop.projects()
 
+    @api.get("/tags")
+    async def list_tags() -> list[Project]:
+        return await workflow().desktop.tags()
+
     @api.get("/tasks")
     async def list_tasks(
         query: Search | None = None, project_id: Identifier | None = None,
         include_done: bool = False, limit: Annotated[int, Query(ge=1, le=100)] = 20,
         offset: Annotated[int, Query(ge=0)] = 0,
+        tag_id: Identifier | None = None, today_only: bool = False, source: TaskSource = "active",
     ) -> TaskPage:
-        return await workflow().list_tasks(query, project_id, include_done, limit, offset)
+        return await workflow().list_tasks(
+            query, project_id, include_done, limit, offset, tag_id=tag_id, today_only=today_only, source=source,
+        )
 
     @api.post("/tasks")
     async def create_task(command: CreateInput) -> Task:
         return await workflow().create_task(command)
 
     @api.get("/tasks/{task_id}")
-    async def get_task(task_id: Identifier) -> Task:
-        return await workflow().desktop.task(task_id)
+    async def get_task(task_id: Identifier, source: TaskSource = "active") -> Task:
+        return await workflow().desktop.task(task_id, source)
 
     @api.patch("/tasks/{task_id}")
     async def update_task(task_id: Identifier, command: UpdateInput) -> Task:

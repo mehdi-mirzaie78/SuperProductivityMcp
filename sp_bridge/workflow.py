@@ -10,6 +10,7 @@ from filelock import AsyncFileLock, Timeout
 
 from .desktop import INBOX_PROJECT, BridgeError, Desktop
 from .models import (
+    PLANNING_FIELDS,
     CreateInput,
     FinishInput,
     FinishResult,
@@ -19,8 +20,11 @@ from .models import (
     Status,
     Task,
     TaskPage,
+    TaskSource,
     UpdateInput,
+    validate_checklist,
 )
+from .profiles import Capability, Profile
 
 
 @dataclass(frozen=True)
@@ -28,33 +32,42 @@ class Creation:
     fingerprint: str
     task_id: str | None
     started: bool
+    resolved_project_id: str | None
 
 
 class CreationJournal:
     def __init__(self, path: Path) -> None:
         self.path = path
         path.parent.mkdir(parents=True, exist_ok=True)
-        self._write(
-            "CREATE TABLE IF NOT EXISTS creations ("
-            "request_id TEXT PRIMARY KEY, fingerprint TEXT NOT NULL, task_id TEXT, "
-            "started INTEGER NOT NULL DEFAULT 0)"
-        )
+        try:
+            with closing(sqlite3.connect(self.path)) as connection, connection:
+                connection.execute("BEGIN IMMEDIATE")
+                connection.execute(
+                    "CREATE TABLE IF NOT EXISTS creations ("
+                    "request_id TEXT PRIMARY KEY, fingerprint TEXT NOT NULL, task_id TEXT, "
+                    "started INTEGER NOT NULL DEFAULT 0, resolved_project_id TEXT)"
+                )
+                columns = {column[1] for column in connection.execute("PRAGMA table_info(creations)")}
+                if "resolved_project_id" not in columns:
+                    connection.execute("ALTER TABLE creations ADD COLUMN resolved_project_id TEXT")
+        except sqlite3.Error:
+            raise self._error() from None
 
     def lookup(self, request_id: str) -> Creation | None:
         try:
             with closing(sqlite3.connect(self.path)) as connection:
                 row = connection.execute(
-                    "SELECT fingerprint, task_id, started FROM creations WHERE request_id = ?",
+                    "SELECT fingerprint, task_id, started, resolved_project_id FROM creations WHERE request_id = ?",
                     (request_id,),
                 ).fetchone()
         except sqlite3.Error:
             raise self._error() from None
-        return Creation(row[0], row[1], bool(row[2])) if row else None
+        return Creation(row[0], row[1], bool(row[2]), row[3]) if row else None
 
-    def reserve(self, request_id: str, fingerprint: str) -> bool:
+    def reserve(self, request_id: str, fingerprint: str, resolved_project_id: str | None = None) -> bool:
         return self._write(
-            "INSERT OR IGNORE INTO creations (request_id, fingerprint) VALUES (?, ?)",
-            (request_id, fingerprint),
+            "INSERT OR IGNORE INTO creations (request_id, fingerprint, resolved_project_id) VALUES (?, ?, ?)",
+            (request_id, fingerprint, resolved_project_id),
         ) == 1
 
     def record_task(self, request_id: str, task_id: str) -> None:
@@ -66,7 +79,7 @@ class CreationJournal:
     def release(self, request_id: str) -> None:
         self._write("DELETE FROM creations WHERE request_id = ? AND task_id IS NULL", (request_id,))
 
-    def _write(self, statement: str, parameters: tuple[str, ...] = ()) -> int:
+    def _write(self, statement: str, parameters: tuple[str | None, ...] = ()) -> int:
         try:
             with closing(sqlite3.connect(self.path)) as connection, connection:
                 return connection.execute(statement, parameters).rowcount
@@ -79,9 +92,10 @@ class CreationJournal:
 
 
 class Workflow:
-    def __init__(self, desktop: Desktop, journal: CreationJournal) -> None:
+    def __init__(self, desktop: Desktop, journal: CreationJournal, profile: Profile) -> None:
         self.desktop = desktop
         self.journal = journal
+        self.profile = profile
         self.mutations = asyncio.Lock()
         self.process_lock = AsyncFileLock(journal.path.with_suffix(".lock"), timeout=10, run_in_executor=False)
 
@@ -99,17 +113,41 @@ class Workflow:
 
     async def list_tasks(
         self, query: str | None, project_id: str | None, include_done: bool, limit: int, offset: int,
+        *, tag_id: str | None = None, today_only: bool = False, source: TaskSource = "active",
     ) -> TaskPage:
-        tasks = await self.desktop.tasks(query=query, project_id=project_id, include_done=include_done)
+        if tag_id is not None and today_only:
+            raise BridgeError(422, "INVALID_INPUT", "Supply a tag filter or today_only in each call.")
+        tasks = await self.desktop.tasks(
+            query=query, project_id=project_id, include_done=include_done,
+            tag_id="TODAY" if today_only else tag_id, source=source,
+        )
         end = offset + limit
         return TaskPage(tasks=tasks[offset:end], next_offset=end if end < len(tasks) else None)
 
     async def update_task(self, task_id: str, command: UpdateInput) -> Task:
+        fields = command.model_dump(include={"title", "notes"}, exclude_none=True)
+        if fields:
+            self.require("tasks_write")
+        if command.notes is not None:
+            self._validate_notes(command.notes)
+        planning = command.model_dump(include=set(PLANNING_FIELDS), exclude_unset=True)
+        if planning:
+            self.require("planning_write")
         async with self._mutation():
-            await self.desktop.task(task_id)
-            return await self.desktop.update(task_id, command.model_dump(exclude_none=True))
+            task = await self.desktop.task(task_id)
+            if task.parent_id is not None and planning.keys() & {"tag_ids", "project_id"}:
+                raise BridgeError(422, "INVALID_INPUT", "Change the parent task's project or tags instead.")
+            if command.project_id is not None and command.project_id != task.project_id:
+                if task.repeat_config_id is not None and not command.allow_series_move:
+                    raise BridgeError(409, "SERIES_MOVE_REQUIRED", "Moving this task also moves the series, archived instances and subtasks. Set allow_series_move only for an intended series move.")
+                await self._validate_project(command.project_id)
+            if command.planned_day is not None:
+                planning["planned_at_ms"] = None
+            fields.update({PLANNING_FIELDS[name]: value for name, value in planning.items()})
+            return await self.desktop.update(task_id, fields)
 
     async def set_task_done(self, task_id: str, is_done: bool) -> Task:
+        self.require("tasks_write")
         async with self._mutation():
             task = await self.desktop.task(task_id)
             if task.is_done == is_done:
@@ -117,22 +155,27 @@ class Workflow:
             return await self.desktop.update(task_id, {"isDone": is_done})
 
     async def create_task(self, command: CreateInput) -> Task:
-        project_id = command.project_id or INBOX_PROJECT
+        self.require("tasks_write")
         if command.parent_task_id is None:
-            fields = ["create_task", command.title, project_id, command.notes]
+            fields = ["create_task", command.title, command.project_id, command.notes]
+            legacy_fields = ["create_task", command.title, command.project_id or INBOX_PROJECT, command.notes]
         else:
             fields = ["create_subtask", command.title, command.parent_task_id, command.notes]
-        fingerprint = sha256(json.dumps(fields).encode()).hexdigest()
+            legacy_fields = fields
+        fingerprint = self._fingerprint([2, *fields])
         async with self._mutation():
             creation = self.journal.lookup(command.request_id)
             if creation is not None:
-                return await self._saved_task(creation, fingerprint)
+                return await self._saved_task(creation, fingerprint, self._fingerprint(legacy_fields))
+            self._validate_notes(command.notes)
             return await self._create_task(
-                command.request_id, fingerprint, command.title, project_id, command.notes,
+                command.request_id, fingerprint, command.title, self._project(command.project_id), command.notes,
                 parent_task_id=command.parent_task_id,
+                from_profile=command.parent_task_id is None and command.project_id is None,
             )
 
     async def start_work(self, command: StartInput) -> StartResult:
+        self.require("tasks_write", "timers")
         async with self._mutation():
             if command.task_id is not None:
                 task = await self.desktop.task(command.task_id)
@@ -140,19 +183,26 @@ class Workflow:
                 return StartResult(task=task, tracking=True)
 
             assert command.title is not None and command.request_id is not None
-            project_id = command.project_id or INBOX_PROJECT
-            fingerprint = sha256(json.dumps([command.title, project_id]).encode()).hexdigest()
+            fingerprint = self._fingerprint([2, "start_work", command.title, command.project_id])
             creation = self.journal.lookup(command.request_id)
             if creation is None:
                 self._check_can_start(await self.desktop.status(), task_id=None)
-                task = await self._create_task(command.request_id, fingerprint, command.title, project_id)
+                project_id = self._project(command.project_id)
+                task = await self._create_task(
+                    command.request_id, fingerprint, command.title, project_id, from_profile=command.project_id is None,
+                )
             else:
-                task = await self._saved_task(creation, fingerprint)
+                legacy_project_id = command.project_id or INBOX_PROJECT
+                legacy = self._fingerprint([command.title, legacy_project_id])
+                task = await self._saved_task(creation, fingerprint, legacy)
                 if creation.started:
                     status = await self.desktop.status()
                     return StartResult(task=task, tracking=status.current_task_id == task.id)
+                project_id = creation.resolved_project_id or command.project_id
+                if creation.fingerprint == legacy:
+                    project_id = legacy_project_id
 
-            if task.title != command.title or task.project_id != project_id:
+            if task.title != command.title or (project_id is not None and task.project_id != project_id):
                 raise BridgeError(
                     502, "CREATED_TASK_DIFFERS", "The created task has a different title or project. "
                     "Inspect the returned task ID before starting it.", task_id=task.id,
@@ -166,8 +216,32 @@ class Workflow:
                 raise
             return StartResult(task=task, tracking=True)
 
-    async def _saved_task(self, creation: Creation, fingerprint: str) -> Task:
-        if creation.fingerprint != fingerprint:
+    def require(self, *capabilities: Capability) -> None:
+        if not self.profile.allows(*capabilities):
+            raise BridgeError(403, "CAPABILITY_DISABLED", "This operation is disabled by the active profile.")
+
+    def _validate_notes(self, notes: str | None) -> None:
+        if self.profile.notes_format == "checklist":
+            try:
+                validate_checklist(notes or "")
+            except ValueError as error:
+                raise BridgeError(422, "INVALID_INPUT", str(error)) from None
+
+    def _project(self, project_id: str | None) -> str:
+        return project_id or self.profile.default_project_id or INBOX_PROJECT
+
+    async def _validate_project(self, project_id: str, *, from_profile: bool = False) -> None:
+        if project_id != INBOX_PROJECT and not any(project.id == project_id for project in await self.desktop.projects()):
+            if from_profile:
+                raise BridgeError(422, "PROFILE_PROJECT_UNAVAILABLE", "The profile's default project is unavailable. Select a project or update the profile.")
+            raise BridgeError(404, "PROJECT_NOT_FOUND", "The active project was not found.")
+
+    @staticmethod
+    def _fingerprint(fields: list) -> str:
+        return sha256(json.dumps(fields).encode()).hexdigest()
+
+    async def _saved_task(self, creation: Creation, *fingerprints: str) -> Task:
+        if creation.fingerprint not in fingerprints:
             raise BridgeError(409, "REQUEST_ID_REUSED", "This request ID belongs to different task input.")
         if creation.task_id is None:
             raise self._uncertain_creation()
@@ -179,7 +253,7 @@ class Workflow:
 
     async def _create_task(
         self, request_id: str, fingerprint: str, title: str, project_id: str, notes: str | None = None,
-        *, parent_task_id: str | None = None,
+        *, parent_task_id: str | None = None, from_profile: bool = False,
     ) -> Task:
         if parent_task_id is not None:
             try:
@@ -190,11 +264,9 @@ class Workflow:
                 raise
             if parent.parent_id is not None:
                 raise BridgeError(422, "INVALID_PARENT", "Choose a top-level task as the parent.")
-        elif project_id != INBOX_PROJECT and not any(
-            project.id == project_id for project in await self.desktop.projects()
-        ):
-            raise BridgeError(404, "PROJECT_NOT_FOUND", "The active project was not found.")
-        if not self.journal.reserve(request_id, fingerprint):
+        else:
+            await self._validate_project(project_id, from_profile=from_profile)
+        if not self.journal.reserve(request_id, fingerprint, project_id if parent_task_id is None else None):
             raise BridgeError(409, "REQUEST_IN_PROGRESS", "Retry the original call with the same request ID.")
         try:
             task = await self.desktop.create(
@@ -232,6 +304,7 @@ class Workflow:
         )
 
     async def start_timer(self, task_id: str) -> Status:
+        self.require("timers")
         async with self._mutation():
             return await self._start_task(await self.desktop.task(task_id), allow_remote_match=True)
 
@@ -275,17 +348,20 @@ class Workflow:
             )
 
     async def pause_work(self, task_id: str) -> PauseResult:
+        self.require("timers")
         async with self._mutation():
             await self.desktop.task(task_id)
             _, stopped = await self._stop_selected(task_id, reject_other_local=True)
             return PauseResult(task_id=task_id, timer_stopped=stopped)
 
     async def stop_timer(self, task_id: str) -> Status:
+        self.require("timers")
         async with self._mutation():
             status, _ = await self._stop_selected(task_id, reject_other_local=True)
             return status
 
     async def finish_work(self, command: FinishInput) -> FinishResult:
+        self.require("tasks_write", "timers")
         async with self._mutation():
             task_id = command.task_id
             task = await self.desktop.task(task_id)

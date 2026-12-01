@@ -1,5 +1,9 @@
 import asyncio
-from contextlib import asynccontextmanager
+import json
+import sqlite3
+from contextlib import asynccontextmanager, closing
+from dataclasses import replace
+from hashlib import sha256
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest import IsolatedAsyncioTestCase
@@ -13,6 +17,7 @@ from mcp.client.streamable_http import streamable_http_client
 from mcp.types import TextContent
 
 from sp_bridge.app import Settings, create_app
+from sp_bridge.profiles import Profile, persian_checklist
 
 
 class DesktopSimulation:
@@ -29,6 +34,8 @@ class DesktopSimulation:
         self.ignore_timer_writes = False
         self.status_delay = 0.0
         self.archived_projects: set[str] = set()
+        self.archived_tasks: set[str] = set()
+        self.today: str | None = None
         self.parent_project_on_create: str | None = None
         self.app = FastAPI()
         self.app.add_api_route("/{path:path}", self.handle, methods=["GET", "POST", "PATCH"])
@@ -63,19 +70,30 @@ class DesktopSimulation:
 
         if path == "status":
             status = {"currentTaskId": self.current, "trackingOnOtherDevice": self.remote}
+            if self.today is not None:
+                status["todayStr"] = self.today
             if self.status_delay:
                 await asyncio.sleep(self.status_delay)
             return self.ok(status)
         if path == "projects":
             return self.ok([{"id": "WORK", "title": "Work"}])
+        if path == "tags":
+            return self.ok([{"id": "FOCUS", "title": "Focus"}])
         if path == "tasks" and request.method == "GET":
             query = request.query_params.get("query", "").lower()
             project = request.query_params.get("projectId")
             include_done = request.query_params.get("includeDone") == "true"
-            assert request.query_params.get("source") == "active"
+            source = request.query_params["source"]
+            tag = request.query_params.get("tagId")
             return self.ok([
                 task for task in self.tasks.values() if query in task["title"].lower()
                 and (project is None or project == task["projectId"]) and (include_done or not task["isDone"])
+                and (source == "all" or (task["id"] in self.archived_tasks) == (source == "archived"))
+                and (source != "active" or task["projectId"] not in self.archived_projects)
+                and (
+                    tag is None or tag in task.get("tagIds", [])
+                    or (tag == "TODAY" and self.today is not None and task.get("dueDay") == self.today)
+                )
             ])
         if path == "tasks" and request.method == "POST":
             body = await request.json()
@@ -117,15 +135,20 @@ class DesktopSimulation:
                 return self.ok({"currentTaskId": task["id"]})
             if len(parts) == 2 and request.method == "GET":
                 assert request.query_params.get("source") == "active"
-                if task["projectId"] in self.archived_projects:
+                if task["projectId"] in self.archived_projects or task["id"] in self.archived_tasks:
                     return self.error("TASK_NOT_FOUND", 404)
                 return self.ok(task)
             if len(parts) == 2 and request.method == "PATCH":
                 body = await request.json()
                 if "title" in body:
                     assert body.pop("isIgnoreShortSyntax") is True
-                assert set(body) <= {"title", "notes", "isDone"}
+                assert set(body) <= {
+                    "title", "notes", "isDone", "projectId", "tagIds", "dueDay", "dueWithTime",
+                    "deadlineDay", "deadlineWithTime", "timeEstimate",
+                }
                 task.update(body)
+                if "deadlineDay" in body and self.today is not None and body["deadlineDay"] == self.today:
+                    task.update(dueDay=self.today, dueWithTime=None)
                 if self.patch_loses_response:
                     raise httpx.ReadTimeout("Write committed before the simulated timeout")
                 return self.ok(task)
@@ -138,6 +161,7 @@ class WorkSessionsTest(IsolatedAsyncioTestCase):
         self.addCleanup(temporary.cleanup)
         self.settings = Settings(
             "fake-desktop-token", "fake-bridge-token-0123456789", Path(temporary.name) / "creations.sqlite3",
+            profile=persian_checklist(),
         )
         self.desktop = DesktopSimulation()
         self.base_url = "http://127.0.0.1:8765"
@@ -163,10 +187,179 @@ class WorkSessionsTest(IsolatedAsyncioTestCase):
             await session.initialize()
             yield session, rest
 
+    async def test_planning_reads_tags_today_archive_and_paging(self):
+        self.desktop.today = "2026-12-01"
+        today = self.desktop.add_task("Plan review")
+        today.update(tagIds=["FOCUS"], dueDay=self.desktop.today, timeEstimate=1800000)
+        archived = self.desktop.add_task("Archived review", notes="Archived notes")
+        archived["isDone"] = True
+        self.desktop.archived_tasks.add(archived["id"])
+        hidden = self.desktop.add_task("Hidden review", project="ARCHIVED_PROJECT")
+        self.desktop.archived_projects.add("ARCHIVED_PROJECT")
+        for _ in range(20):
+            self.desktop.add_task("Another review")
+
+        async with self.mcp_session() as (session, rest):
+            tags = await session.call_tool("list_tags", {})
+            self.assertFalse(tags.is_error, tags.content)
+            self.assertEqual((await rest.get("/tags")).json(), [{"id": "FOCUS", "title": "Focus"}])
+            status = await session.call_tool("get_status", {})
+            assert status.structured_content is not None
+            self.assertEqual(status.structured_content["today_str"], self.desktop.today)
+
+            for filters in ({"tag_id": "FOCUS"}, {"today_only": True}):
+                result = await session.call_tool("list_tasks", filters)
+                self.assertFalse(result.is_error, result.content)
+                assert result.structured_content is not None
+                [saved] = result.structured_content["tasks"]
+                self.assertEqual(saved["id"], today["id"])
+                self.assertEqual(saved["estimate_ms"], 1800000)
+
+            self.assertEqual((await rest.get("/tasks", params={"tag_id": "FOCUS", "today_only": True})).status_code, 422)
+            page = (await rest.get("/tasks")).json()
+            self.assertEqual(len(page["tasks"]), 20)
+            self.assertEqual(page["next_offset"], 20)
+            tail = (await rest.get("/tasks", params={"offset": 20})).json()
+            self.assertEqual(len(tail["tasks"]), 1)
+            self.assertIsNone(tail["tasks"][0]["planned_day"])
+            self.assertIsNone(tail["next_offset"])
+
+            archived_id = archived["id"]
+            self.assertEqual((await rest.get(f"/tasks/{archived_id}")).status_code, 404)
+            result = await session.call_tool("get_task", {"task_id": archived_id, "source": "archived"})
+            self.assertFalse(result.is_error, result.content)
+            assert result.structured_content is not None
+            self.assertEqual(result.structured_content["notes"], "Archived notes")
+            combined = await rest.get("/tasks", params={"query": "Archived", "source": "all", "include_done": True})
+            self.assertEqual([task["id"] for task in combined.json()["tasks"]], [archived_id])
+            self.assertEqual((await rest.get(f"/tasks/{hidden['id']}", params={"source": "archived"})).status_code, 404)
+            self.assertEqual((await rest.get(f"/tasks/{hidden['id']}", params={"source": "all"})).json()["id"], hidden["id"])
+
+    async def test_planning_updates_clear_and_preserve_fields_across_transports(self):
+        profile = Profile(name="planning-only", enabled_capabilities=("planning_write",))
+        self.settings = replace(self.settings, profile=profile)
+        task = self.desktop.add_task(notes="Prior notes")
+        task.update(dueWithTime=1796140800000, deadlineDay="2026-12-10", tagIds=["FOCUS"])
+        path = f"/tasks/{task['id']}"
+        async with self.mcp_session() as (session, rest):
+            tools = {tool.name: tool for tool in (await session.list_tools()).tools}
+            fields = tools["update_task"].input_schema["properties"]
+            self.assertIn("clear_fields", fields)
+            self.assertNotIn("title", fields)
+            self.assertNotIn("create_task", tools)
+            for changes in (
+                {"planned_day": "2026-02-30"}, {"planned_at_ms": "1796140800000"},
+                {"planned_day": "2026-12-02", "planned_at_ms": 1796140800000}, {"tag_ids": None},
+                {"deadline_day": "2026-12-02", "deadline_at_ms": 1796140800000},
+            ):
+                self.assertEqual((await rest.patch(path, json=changes)).status_code, 422)
+            self.assertEqual(self.desktop.writes, [])
+            result = await session.call_tool("update_task", {
+                "task_id": task["id"], "planned_day": "2026-12-02", "estimate_ms": 1800000, "project_id": "WORK",
+            })
+            self.assertFalse(result.is_error, result.content)
+            assert result.structured_content is not None
+            self.assertEqual(result.structured_content["planned_day"], "2026-12-02")
+            self.assertIsNone(result.structured_content["planned_at_ms"])
+            self.assertEqual(result.structured_content["deadline_day"], "2026-12-10")
+            self.assertEqual(result.structured_content["tag_ids"], ["FOCUS"])
+            self.assertEqual(result.structured_content["estimate_ms"], 1800000)
+            self.assertEqual(result.structured_content["project_id"], "WORK")
+            cleared = await session.call_tool("update_task", {
+                "task_id": task["id"], "clear_fields": ["planned_day"], "tag_ids": [], "estimate_ms": 0,
+            })
+            self.assertFalse(cleared.is_error, cleared.content)
+            assert cleared.structured_content is not None
+            self.assertIsNone(cleared.structured_content["planned_day"])
+            self.assertEqual(cleared.structured_content["tag_ids"], [])
+            self.assertEqual(cleared.structured_content["estimate_ms"], 0)
+            response = await rest.patch(path, json={"deadline_day": None})
+            self.assertEqual(response.status_code, 200)
+            self.assertIsNone(response.json()["deadline_day"])
+            self.assertEqual(response.json()["notes"], "Prior notes")
+            self.desktop.today = "2026-12-03"
+            result = await rest.patch(path, json={"planned_at_ms": 1796140800000, "deadline_day": self.desktop.today})
+            self.assertEqual(result.json()["planned_day"], self.desktop.today)
+            self.assertIsNone(result.json()["planned_at_ms"])
+            self.assertEqual(len(self.desktop.writes), 4)
+
+    async def test_recurring_project_move_requires_intent_and_children_reject_org_edits(self):
+        self.settings = replace(self.settings, profile=Profile(name="planning"))
+        parent = self.desktop.add_task()
+        parent["repeatCfgId"] = "series-123"
+        child = self.desktop.add_task(parent_id=parent["id"])
+        async with self.bridge() as (_, rest):
+            for changes in ({"project_id": "WORK"}, {"tag_ids": ["FOCUS"]}):
+                denied = await rest.patch(f"/tasks/{child['id']}", json=changes)
+                self.assertEqual(denied.status_code, 422)
+            path = f"/tasks/{parent['id']}"
+            result = await rest.patch(path, json={"project_id": "WORK"})
+            self.assertEqual(result.status_code, 409)
+            self.assertEqual(result.json()["error"]["code"], "SERIES_MOVE_REQUIRED")
+            self.assertEqual(self.desktop.writes, [])
+            result = await rest.patch(path, json={"project_id": "WORK", "allow_series_move": True})
+            self.assertEqual(result.json()["project_id"], "WORK")
+            self.assertEqual(result.json()["repeat_config_id"], "series-123")
+
+    async def test_read_only_profile_at_both_entry_points(self):
+        self.settings = replace(self.settings, profile=Profile(name="read-only", enabled_capabilities=()))
+        task_id = self.desktop.add_task()["id"]
+        async with self.mcp_session() as (session, rest):
+            self.assertEqual({tool.name for tool in (await session.list_tools()).tools}, {
+                "list_tags", "list_projects", "list_tasks", "get_task", "get_status",
+            })
+            self.assertTrue((await session.call_tool("start_timer", {"task_id": task_id})).is_error)
+            for method, path, data in (
+                ("POST", "/tasks", {"title": "Denied", "request_id": "denied"}),
+                ("PATCH", f"/tasks/{task_id}", {"title": "Denied"}),
+                ("PATCH", f"/tasks/{task_id}", {"planned_day": "2026-12-02"}),
+                ("PUT", f"/tasks/{task_id}/done", {"is_done": True}),
+                ("POST", "/work/start", {"task_id": task_id}),
+            ):
+                result = await rest.request(method, path, json=data)
+                self.assertEqual(result.status_code, 403, result.text)
+                self.assertEqual(result.json()["error"]["code"], "CAPABILITY_DISABLED")
+            self.assertEqual(self.desktop.writes, [])
+
+    async def test_migrated_requests_and_new_replays_keep_the_original_destination(self):
+        old = self.desktop.add_task("Old", notes="- [ ] Keep")
+        fields = ["create_task", "Old", "INBOX_PROJECT", "- [ ] Keep"]
+        with closing(sqlite3.connect(self.settings.journal_path)) as db, db:
+            db.execute(
+                "CREATE TABLE creations (request_id TEXT PRIMARY KEY, fingerprint TEXT NOT NULL, "
+                "task_id TEXT, started INTEGER NOT NULL DEFAULT 0)"
+            )
+            db.execute(
+                "INSERT INTO creations (request_id, fingerprint, task_id) VALUES (?, ?, ?)",
+                ("legacy", sha256(json.dumps(fields).encode()).hexdigest(), old["id"]),
+            )
+
+        self.settings = replace(self.settings, profile=Profile(name="markdown", default_project_id="WORK"))
+        original = {"title": "New", "request_id": "new"}
+        async with self.bridge() as (_, rest):
+            replay = await rest.post("/tasks", json={"title": "Old", "notes": "- [ ] Keep", "request_id": "legacy"})
+            self.assertEqual(replay.json()["id"], old["id"])
+            created = (await rest.post("/tasks", json=original)).json()
+            self.assertEqual(created["project_id"], "WORK")
+            path = f"/tasks/{created['id']}"
+            updated = await rest.patch(path, json={"notes": "Markdown notes"})
+            self.assertEqual(updated.json()["notes"], "Markdown notes")
+            self.assertEqual((await rest.patch(path, json={"notes": ""})).json()["notes"], "")
+
+        current = persian_checklist().model_copy(update={"default_project_id": "MISSING"})
+        self.settings = replace(self.settings, profile=current)
+        async with self.bridge() as (_, rest):
+            replay = await rest.post("/tasks", json=original)
+            self.assertEqual(replay.json()["id"], created["id"])
+            self.assertEqual(replay.json()["project_id"], "WORK")
+            missing = await rest.post("/tasks", json={**original, "request_id": "newer", "notes": "- [ ] Review"})
+            self.assertEqual(missing.json()["error"]["code"], "PROFILE_PROJECT_UNAVAILABLE")
+        self.assertEqual(len(self.desktop.tasks), 2)
+
     async def test_mcp_starts_and_finishes_same_task_rest_can_read(self):
         async with self.mcp_session() as (session, rest):
             tools = await session.list_tools()
-            self.assertEqual(len(tools.tools), 12)
+            self.assertEqual(len(tools.tools), 13)
             projects = await session.call_tool("list_projects", {})
             self.assertFalse(projects.is_error, projects.content)
             prompt = await session.get_prompt("work_session")
@@ -207,7 +400,7 @@ class WorkSessionsTest(IsolatedAsyncioTestCase):
             start = await session.call_tool("start_timer", selected)
             self.assertFalse(start.is_error, start.content)
             self.assertEqual(start.structured_content, {
-                "current_task_id": task["id"], "tracking_on_other_device": None,
+                "current_task_id": task["id"], "tracking_on_other_device": None, "today_str": None,
             })
             task["isDone"] = True  # The app can mark a running task done.
             retry = await session.call_tool("start_timer", selected)
@@ -226,7 +419,9 @@ class WorkSessionsTest(IsolatedAsyncioTestCase):
             for _ in range(2):
                 stop = await session.call_tool("stop_timer", selected)
                 self.assertFalse(stop.is_error, stop.content)
-                self.assertEqual(stop.structured_content, {"current_task_id": None, "tracking_on_other_device": None})
+                self.assertEqual(stop.structured_content, {
+                    "current_task_id": None, "tracking_on_other_device": None, "today_str": None,
+                })
             status = await session.call_tool("get_status", {})
             self.assertFalse(status.is_error, status.content)
             self.assertEqual(status.structured_content, stop.structured_content)
@@ -250,6 +445,7 @@ class WorkSessionsTest(IsolatedAsyncioTestCase):
             self.assertFalse(retry.is_error, retry.content)
             self.assertEqual(retry.structured_content, {
                 "current_task_id": None, "tracking_on_other_device": {"task_id": task["id"], "device_label": "Browser"},
+                "today_str": None,
             })
             remote_stop = await session.call_tool("stop_timer", selected)
             self.assertTrue(remote_stop.is_error)
@@ -437,6 +633,29 @@ class WorkSessionsTest(IsolatedAsyncioTestCase):
         self.assertEqual(self.desktop.writes.count(("POST", "tasks")), 1)
         self.assertEqual(self.desktop.writes.count(("POST", "tasks/task-1/start")), 2)
         self.assertIsNone(self.desktop.current)
+
+    async def test_pending_start_checks_original_project_across_profile_changes(self):
+        self.settings = replace(self.settings, profile=Profile(name="work", default_project_id="WORK"))
+        self.desktop.reject_start = True
+        request = {"title": "New", "request_id": "pending-start"}
+        async with self.bridge() as (_, client):
+            failed = await client.post("/work/start", json=request)
+            self.assertEqual(failed.json()["error"]["code"], "DESKTOP_NOT_READY")
+        task_id = failed.json()["error"]["task_id"]
+
+        self.settings = replace(self.settings, profile=persian_checklist())
+        self.desktop.reject_start = False
+        async with self.bridge() as (_, client):
+            self.desktop.tasks[task_id]["projectId"] = "INBOX_PROJECT"
+            moved = await client.post("/work/start", json=request)
+            self.assertEqual(moved.json()["error"]["code"], "CREATED_TASK_DIFFERS")
+            self.assertIsNone(self.desktop.current)
+
+            self.desktop.tasks[task_id]["projectId"] = "WORK"
+            replay = await client.post("/work/start", json=request)
+            self.assertTrue(replay.json()["tracking"])
+            self.assertEqual(replay.json()["task"]["project_id"], "WORK")
+        self.assertEqual(self.desktop.writes.count(("POST", "tasks")), 1)
 
     async def test_create_timeout_after_commit_is_never_replayed(self):
         self.desktop.create_loses_response = True

@@ -5,7 +5,7 @@ from typing import Any, TypeVar
 import httpx
 from pydantic import TypeAdapter, ValidationError
 
-from .models import ErrorDetail, Project, Status, Task, TaskSummary
+from .models import ErrorDetail, Project, Status, Task, TaskSource, TaskSummary
 
 DESKTOP_URL = "http://127.0.0.1:3876"
 INBOX_PROJECT = "INBOX_PROJECT"
@@ -38,17 +38,30 @@ class Desktop:
     async def projects(self) -> list[Project]:
         return await self._request("GET", "/projects", list[Project])
 
+    async def tags(self) -> list[Project]:
+        return await self._request("GET", "/tags", list[Project])
+
     async def tasks(
-        self, *, query: str | None, project_id: str | None, include_done: bool
+        self, *, query: str | None, project_id: str | None, include_done: bool,
+        tag_id: str | None = None, source: TaskSource = "active",
     ) -> list[TaskSummary]:
-        params: dict[str, str | bool] = {"source": "active", "includeDone": include_done}
+        params: dict[str, str | bool] = {"source": source, "includeDone": include_done}
         if query is not None:
             params["query"] = query
         if project_id is not None:
             params["projectId"] = project_id
+        if tag_id is not None:
+            params["tagId"] = tag_id
         return await self._request("GET", "/tasks", list[TaskSummary], params=params)
 
-    async def task(self, task_id: str) -> Task:
+    async def task(self, task_id: str, source: TaskSource = "active") -> Task:
+        if source != "active":
+            # The collection endpoint supports archived reads, including on Desktop v20.2.
+            tasks = await self._request("GET", "/tasks", list[Task], params={"source": source, "includeDone": True})
+            for task in tasks:
+                if task.id == task_id:
+                    return task
+            raise BridgeError(404, "TASK_NOT_FOUND", f"The task was not found in source {source!r}.")
         task = await self._request("GET", f"/tasks/{task_id}", Task, params={"source": "active"})
         if task.id != task_id:
             raise invalid_response()
@@ -72,7 +85,7 @@ class Desktop:
             payload["isIgnoreShortSyntax"] = True
         task = await self._request("PATCH", f"/tasks/{task_id}", Task, json=payload)
         returned_fields = {"title": task.title, "notes": task.notes, "isDone": task.is_done}
-        if task.id != task_id or any(returned_fields[name] != value for name, value in fields.items()):
+        if task.id != task_id or any(fields[name] != value for name, value in returned_fields.items() if name in fields):
             raise invalid_response(outcome_unknown=True)
         return task
 

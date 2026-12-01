@@ -48,13 +48,33 @@ Try these messages in either assistant.
 - “Mark my tax export task done” or “Reopen my tax export task.”
 - “Start the timer for Phase 7” or “Stop the timer for Phase 7.”
 
-For a named task, the assistant searches first, asks you to select a match when needed, and reads the selected task before editing it. New tasks go to the Inbox unless you ask for a named project. [Task workflow prompt](sp_bridge/agent.py)
+For a named task, the assistant searches first, asks you to select a match when needed, and reads the selected task before editing it. A new top-level task goes to the requested project, the selected profile's default project, or the Inbox in that order. [Task workflow prompt](sp_bridge/agent.py)
 
 To create a child, pass `parent_task_id` to `create_task` in place of `project_id`. The result includes the child's `id`, `parent_id`, and inherited `project_id`. Use `get_task` on the parent to see the child in `subtask_ids`. To mark a task done or reopen it, use `set_task_done` with `is_done: true` or `is_done: false`. An already running timer continues, as it does with the app's Done button. [Super Productivity task API](https://super-productivity.com/docs/reference/api/#task-endpoints) · [Time tracking on completion](https://super-productivity.com/docs/explanation/how-time-is-logged/#marking-tasks-complete)
 
 Use `start_timer(task_id)` and `stop_timer(task_id)` for an existing task. Both return the same status fields as `get_status`. A repeat start returns the current status, and another task's local or reported SuperSync timer blocks startup. To stop a timer running on another device, use Super Productivity's live-tracking indicator. [Desktop task control](https://super-productivity.com/docs/reference/api/#task-control-endpoints) · [SuperSync tracking presence](https://super-productivity.com/docs/reference/sync-integration-comparison/)
 
-The agent writes titles and checklist items in Persian, even when the brief is in English. Technical terms and acronyms such as `SSO`, `API`, and `Session` stay in English, and code identifiers, commands, filenames, and links retain their original spelling. Each action uses its own checkbox. Use `- [ ]` for open items and `- [x]` for work already completed. Super Productivity lets you toggle the rendered checkboxes in the task notes. [Super Productivity task notes](https://super-productivity.com/docs/explanation/task-notes/)
+## Profiles
+
+Existing installations with saved settings or a creation journal automatically select `persian-checklist` on first launch after upgrading. This preset drafts Persian titles and one Markdown checkbox per item, with technical terms such as `SSO`, `API`, and `Session` kept in English. Fresh installations use the language of the brief and accept Markdown notes. To select the compatibility preset on an installation without saved state, run `super-productivity-mcp profile use persian-checklist`. [Bundled Persian checklist preset](sp_bridge/presets/persian-checklist.json)
+
+```powershell
+super-productivity-mcp profile list
+super-productivity-mcp profile show
+super-productivity-mcp profile edit persian-checklist --enable planning_write
+super-productivity-mcp profile export persian-checklist my-preset.json
+super-productivity-mcp profile import my-preset.json --replace
+```
+
+Preferences and the default selection live in `profiles.sqlite3` alongside the bridge settings. Exports contain profile preferences and any configured drafting example. Project IDs are omitted by default and can be included with `--include-project-id`. For a separate profile, change the exported JSON's `name` before importing it, then use `profile use NAME`. Either `serve` or `stdio` can override that selection with `--profile NAME`. Reconnect the MCP client or restart the HTTP bridge after editing or switching profiles.
+
+On migrated profiles, planning reads are available immediately. Enable `planning_write` to let the agent edit planning fields. To create a read-only profile, import a preset with an empty `enabled_capabilities` list.
+
+## Planning tasks
+
+Ask the agent “Which tasks are planned for Today?” or “Find completed tasks tagged Focus in the archive.” The MCP can use `list_tags` to resolve a tag, then call `list_tasks` with a tag or `today_only` and optionally `source: "archived"` or `source: "all"`. Use `get_status.today_str` for Desktop's logical date. [Desktop's task and Today filters](https://super-productivity.com/docs/reference/api/#task-endpoints)
+
+With planning writes enabled, ask the agent to schedule a task, set a separate deadline or estimate, update tags, or move the task to a project. Use `YYYY-MM-DD` for days and Unix milliseconds for times and estimates. Omitted fields follow existing Desktop behavior. For MCP date clears, list the fields in `clear_fields`, such as `["deadline_day", "deadline_at_ms"]`. REST clients can send explicit `null` for those fields. Use an empty tag list to clear tags and zero to clear the estimate. Tag lists replace the current set. Parent project moves include their children, and recurring moves require `allow_series_move: true` because they affect the whole series. [Desktop's task update behavior](https://super-productivity.com/docs/reference/api/#task-endpoints)
 
 ## Test with your SuperSync account
 
@@ -72,7 +92,7 @@ Agents should use a fresh request ID for each task and reuse that ID with the or
 - SuperSync’s hosted MCP captures new Inbox tasks. The official desktop MCP additionally supports reading tasks and notes. For this workflow, task edits and timer control are available through the desktop REST API. [Super Productivity API reference](https://super-productivity.com/docs/reference/api/)
 - SP Local Go Bridge is a ready-made desktop alternative with individual task, notes, and timer operations. An assistant can compose those operations. This project provides `start_work` and `finish_work` as single calls and exposes the same operations through FastAPI. [SP Local Go Bridge](https://github.com/CameronBrooks11/super-productivity-local-gobridge)
 
-The MCP URL is for assistants running on the same machine. You can keep using the browser app to view synced tasks. Clients configured with `stdio --task-only` get task tools and direct timer control for existing tasks. HTTP and plain `stdio` also expose the combined work-session tools.
+The MCP URL is for assistants running on the same machine. You can keep using the browser app to view synced tasks. Clients configured with `stdio --task-only` get task tools and direct timer control when their profile permits those operations. HTTP and plain `stdio` can also expose the combined work-session tools.
 
 ## Development
 
