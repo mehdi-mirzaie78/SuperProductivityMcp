@@ -123,6 +123,16 @@ Reconnect your MCP client after enabling the capability. Find a project ID with 
 
 The matching read-only REST routes are `GET /notes?project_id=...` and `GET /notes/{note_id}`. [Desktop notes API](https://super-productivity.com/docs/reference/api/#note-endpoints)
 
+### Capture tasks into the Inbox
+
+Launch a dedicated MCP connection with `super-productivity-mcp stdio --task-only --profile inbox-capture`. This profile exposes one tool, `create_task`. Pass the title, request ID, and optional notes inside `command`.
+
+```json
+{"command": {"title": "Review exporter logs", "request_id": "capture-example-1"}}
+```
+
+The receipt is `{"created": true}`. Reuse the original request ID and input on retry. If the bridge reports `CAPTURE_OUTCOME_UNKNOWN`, verify the Inbox in Desktop before submitting a new request. For HTTP mode, run `serve --profile inbox-capture` and send the inner object to authenticated `POST /tasks`.
+
 ### Set time already worked on a date
 
 Launch the MCP client with `super-productivity-mcp stdio --task-only --profile persian-checklist` as its server command. To set the export task’s November 30 total to 25 minutes, call `set_task_time_spent` with the following arguments. Replace the example ID with the ID from `get_task`.

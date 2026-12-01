@@ -103,6 +103,16 @@ class CreateInput(PlanningInput):
         return self
 
 
+class CaptureInput(Input):
+    title: Title
+    request_id: Identifier
+    notes: Notes | None = None
+
+
+class CaptureResult(BaseModel):
+    created: Literal[True]
+
+
 class SetDoneInput(Input):
     is_done: StrictBool
 

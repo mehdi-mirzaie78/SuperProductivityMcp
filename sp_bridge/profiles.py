@@ -3,14 +3,15 @@ from collections.abc import Callable
 from contextlib import closing
 from importlib.resources import files
 from pathlib import Path
-from typing import Annotated, Literal
+from typing import Annotated, Literal, Self
 
-from pydantic import BaseModel, ConfigDict, Field, StringConstraints
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints, model_validator
 
 from .models import Identifier, Notes, Title
 
 Capability = Literal[
-    "tasks_write", "timers", "planning_write", "archive", "manual_time", "recurrence", "project_notes", "simple_counters",
+    "tasks_write", "timers", "planning_write", "archive", "manual_time", "recurrence",
+    "project_notes", "simple_counters", "capture_inbox",
 ]
 Language = Annotated[str, StringConstraints(pattern=r"^[a-zA-Z]{2,8}(-[a-zA-Z0-9]{2,8})*$")]
 
@@ -33,6 +34,12 @@ class Profile(BaseModel):
     drafting_guidance: tuple[str, ...] = Field(default=(), max_length=16)
     example: Example | None = None
 
+    @model_validator(mode="after")
+    def validate_capture_permissions(self) -> Self:
+        if self.allows("capture_inbox") and self.enabled_capabilities != ("capture_inbox",):
+            raise ValueError("Use capture_inbox on its own. Inbox capture cannot grant other capabilities.")
+        return self
+
     def allows(self, *capabilities: Capability) -> bool:
         return all(capability in self.enabled_capabilities for capability in capabilities)
 
@@ -48,11 +55,12 @@ class ProfileStore:
         directory.mkdir(parents=True, exist_ok=True)
         default = Profile(name="default")
         preset = persian_checklist()
+        capture = Profile(name="inbox-capture", enabled_capabilities=("capture_inbox",))
         initial = preset if legacy else default
         with closing(sqlite3.connect(self.path)) as db, db:
             db.execute("CREATE TABLE IF NOT EXISTS profiles (name TEXT PRIMARY KEY, data TEXT NOT NULL)")
             db.execute("CREATE TABLE IF NOT EXISTS selection (id INTEGER PRIMARY KEY CHECK(id = 1), name TEXT NOT NULL)")
-            for profile in (default, preset):
+            for profile in (default, preset, capture):
                 db.execute("INSERT OR IGNORE INTO profiles VALUES (?, ?)", (profile.name, profile.model_dump_json()))
             db.execute("INSERT OR IGNORE INTO selection VALUES (1, ?)", (initial.name,))
             if db.execute("PRAGMA user_version").fetchone()[0] == 0:

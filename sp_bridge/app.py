@@ -1,5 +1,6 @@
 import os
 import re
+from collections.abc import Callable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -19,6 +20,8 @@ from .desktop import BridgeError, desktop_session
 from .models import (
     ArchiveResult,
     CalendarDay,
+    CaptureInput,
+    CaptureResult,
     CreateInput,
     CreateRepeatInput,
     DayTime,
@@ -135,6 +138,19 @@ def create_app(
         responses={status: {"model": ErrorResponse} for status in (401, 403, 404, 409, 422, 502, 503, 504)},
     )
 
+    if profile.allows("capture_inbox"):
+        @api.post("/tasks")
+        async def capture_task(command: CaptureInput) -> CaptureResult:
+            return await workflow().capture_task(command)
+    else:
+        _register_work_routes(api, workflow)
+
+    app.include_router(api)
+    app.mount("/", mcp_app)
+    return app
+
+
+def _register_work_routes(api: APIRouter, workflow: Callable[[], Workflow]) -> None:
     @api.get("/status")
     async def get_status() -> Status:
         return await workflow().desktop.status()
@@ -243,7 +259,3 @@ def create_app(
     @api.post("/work/finish")
     async def finish_work(command: FinishInput) -> FinishResult:
         return await workflow().finish_work(command)
-
-    app.include_router(api)
-    app.mount("/", mcp_app)
-    return app

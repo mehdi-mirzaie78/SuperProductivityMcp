@@ -12,6 +12,8 @@ from .models import (
     AddedDuration,
     ArchiveResult,
     CalendarDay,
+    CaptureInput,
+    CaptureResult,
     ClearPlanningField,
     CreateInput,
     CreateRepeatInput,
@@ -127,6 +129,23 @@ def create_mcp(workflow: Callable[[], Workflow], profile: Profile, *, task_only:
     guidance = "\n".join((language, terms, notes, *profile.drafting_guidance))
     if profile.example is not None:
         guidance += f"\nExample title: {profile.example.title}\nExample notes:\n{profile.example.notes}"
+    if profile.allows("capture_inbox"):
+        server = MCPServer(
+            "Super Productivity Inbox Capture",
+            instructions=(
+                "Create new tasks in the Inbox. Use a fresh request ID for each new task and reuse it on retry.\n"
+                f"{guidance}"
+            ),
+            version=__version__,
+            log_level="WARNING",
+        )
+
+        @server.tool(annotations=ToolAnnotations(idempotent_hint=True))
+        async def create_task(command: CaptureInput) -> CaptureResult:
+            """Capture a task in the Inbox and return a confirmation."""
+            return await _invoke(workflow().capture_task(command))
+
+        return server
     tasks_write = profile.allows("tasks_write")
     planning_write = profile.allows("planning_write")
     timers = profile.allows("timers")

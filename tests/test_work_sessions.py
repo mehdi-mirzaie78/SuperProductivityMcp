@@ -53,6 +53,7 @@ class DesktopSimulation:
         self.counters_available = True
         self.focus: dict | None = {"mode": "Flowtime", "cycle": 1, "isSessionDone": False, "timer": None}
         self.create_ignores_planning = False
+        self.create_response_project: str | None = None
         self.repeat_rules: dict[str, dict] = {}
         self.recurrence_available = True
         self.repeat_create_loses_response = False
@@ -229,6 +230,8 @@ class DesktopSimulation:
                     task.update(dueDay=self.today, dueWithTime=None)
             if self.create_loses_response:
                 raise httpx.ReadTimeout("Write committed before the simulated timeout")
+            if self.create_response_project is not None:
+                return self.ok({**task, "projectId": self.create_response_project}, 201)
             return self.ok(task, 201)
         if path == "task-control/stop" and request.method == "POST":
             assert self.current is not None
@@ -1176,6 +1179,68 @@ class WorkSessionsTest(IsolatedAsyncioTestCase):
                 self.assertEqual(result.status_code, 403, result.text)
                 self.assertEqual(result.json()["error"]["code"], "CAPABILITY_DISABLED")
             self.assertEqual(self.desktop.writes, [])
+
+    async def test_inbox_capture_exposes_only_creation_and_retries_without_reading(self):
+        profile = Profile(name="inbox-capture", default_project_id="WORK", enabled_capabilities=("capture_inbox",))
+        self.settings = replace(self.settings, profile=profile)
+        existing = self.desktop.add_task(notes="Existing private notes")["id"]
+        self.desktop.current = existing
+        command = {"title": "Capture a #literal title", "notes": "New notes", "request_id": "capture-one"}
+        async with self.mcp_session() as (session, rest):
+            tools = (await session.list_tools()).tools
+            self.assertEqual([tool.name for tool in tools], ["create_task"])
+            self.assertEqual((await session.list_prompts()).prompts, [])
+            self.assertEqual(set((await rest.get("/openapi.json")).json()["paths"]), {"/health", "/tasks"})
+            for method, path in (
+                ("GET", "/status"), ("GET", "/projects"), ("GET", "/tags"), ("GET", "/focus"),
+                ("GET", "/tasks"), ("GET", f"/tasks/{existing}"), ("GET", "/notes?project_id=WORK"),
+                ("GET", "/simple-counters"), ("GET", "/repeat-rules"), ("PATCH", f"/tasks/{existing}"),
+                ("POST", f"/tasks/{existing}/archive"), ("DELETE", f"/tasks/{existing}"),
+            ):
+                response = await rest.request(method, path)
+                self.assertIn(response.status_code, (404, 405), response.text)
+            self.assertEqual((await rest.post("/tasks", json=command, headers={"Authorization": ""})).status_code, 401)
+            bad = {**command, "project_id": "WORK"}
+            self.assertEqual((await rest.post("/tasks", json=bad)).status_code, 422)
+            self.assertTrue((await session.call_tool("create_task", {"command": bad})).is_error)
+            self.assertTrue((await session.call_tool("get_task", {"task_id": existing})).is_error)
+            self.assertEqual(self.desktop.requests, [])
+
+            saved = await session.call_tool("create_task", {"command": command})
+            self.assertFalse(saved.is_error, saved.content)
+            self.assertEqual(saved.structured_content, {"created": True})
+            captured = self.desktop.tasks["task-2"]
+            self.assertEqual(captured["projectId"], "INBOX_PROJECT")
+            self.assertEqual(captured["title"], command["title"])
+            self.assertEqual(captured["notes"], command["notes"])
+            self.assertEqual(self.desktop.current, existing)
+
+        async with self.bridge() as (_, rest):
+            self.assertEqual((await rest.post("/tasks", json=command)).json(), {"created": True})
+            conflict = await rest.post("/tasks", json={**command, "title": "Different title"})
+            self.assertEqual(conflict.json()["error"]["code"], "REQUEST_ID_REUSED")
+        self.settings = replace(self.settings, profile=Profile(name="default"))
+        async with self.bridge() as (_, rest):
+            conflict = await rest.post("/tasks", json=command)
+            self.assertEqual(conflict.json()["error"]["code"], "REQUEST_ID_REUSED")
+        self.assertEqual(self.desktop.requests, [("POST", "tasks")])
+
+    async def test_inbox_capture_holds_uncertain_or_mismatched_creations(self):
+        profile = Profile(name="inbox-capture", enabled_capabilities=("capture_inbox",))
+        self.settings = replace(self.settings, profile=profile)
+        for request_id in ("capture-timeout", "capture-mismatch"):
+            command = {"title": "Capture test", "request_id": request_id}
+            self.desktop.create_loses_response = request_id == "capture-timeout"
+            self.desktop.create_response_project = "WORK" if request_id == "capture-mismatch" else None
+            for _ in range(2):
+                async with self.bridge() as (_, rest):
+                    response = await rest.post("/tasks", json=command)
+                    self.assertEqual(response.status_code, 409)
+                    error = response.json()["error"]
+                    self.assertEqual(error["code"], "CAPTURE_OUTCOME_UNKNOWN")
+                    self.assertTrue(error["outcome_unknown"])
+                    self.assertNotIn("task_id", error)
+        self.assertEqual(self.desktop.requests, [("POST", "tasks")] * 2)
 
     async def test_migrated_requests_and_new_replays_keep_the_original_destination(self):
         old = self.desktop.add_task("Old", notes="- [ ] Keep")

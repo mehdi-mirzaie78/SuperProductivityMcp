@@ -182,8 +182,39 @@ class CliTest(TestCase):
         self.assertEqual(self.run_cli("profile", "edit", old.name, "--disable", "manual_time")[0], 0)
         self.assertEqual(json.loads(self.run_cli("profile", "show")[1]), old.model_dump(mode="json"))
 
+    def test_inbox_capture_profile_rejects_combined_permissions(self):
+        status, output, _ = self.run_cli("profile", "show", "inbox-capture")
+        self.assertEqual(status, 0)
+        self.assertEqual(json.loads(output)["enabled_capabilities"], ["capture_inbox"])
+        status, _, error = self.run_cli("profile", "edit", "inbox-capture", "--enable", "project_notes")
+        self.assertEqual(status, 1)
+        self.assertIn("Use capture_inbox on its own", error)
+        self.assertIn("default (default)", self.run_cli("profile", "list")[1])
+
 
 class InstalledStdioTest(IsolatedAsyncioTestCase):
+    async def test_mcp_inbox_capture_discovers_only_create_task(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            config_dir = root / "config"
+            cli.write_json(config_dir / "settings.json", {"desktop_token": "fake-desktop-token"})
+            executable = "super-productivity-mcp.exe" if os.name == "nt" else "super-productivity-mcp"
+            params = StdioServerParameters(
+                command=str(Path(sys.executable).with_name(executable)),
+                args=["stdio", "--task-only", "--profile", "inbox-capture"], cwd=str(root),
+                env={"SP_BRIDGE_CONFIG_DIR": str(config_dir), "SP_API_TOKEN": "", "SP_BRIDGE_TOKEN": ""},
+            )
+            async with (
+                stdio_client(params) as (read, write),
+                ClientSession(read, write, read_timeout_seconds=8) as session,
+            ):
+                await session.initialize()
+                tools = (await session.list_tools()).tools
+                self.assertEqual([tool.name for tool in tools], ["create_task"])
+                schema = tools[0].output_schema
+                assert schema is not None
+                self.assertEqual(set(schema["properties"]), {"created"})
+
     async def test_mcp_client_launches_from_outside_project(self):
         with TemporaryDirectory() as directory:
             directory = Path(directory)

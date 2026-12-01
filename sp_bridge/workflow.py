@@ -16,6 +16,8 @@ from .models import (
     DAY_MS,
     PLANNING_FIELDS,
     ArchiveResult,
+    CaptureInput,
+    CaptureResult,
     CreateInput,
     CreateRepeatInput,
     DayTime,
@@ -443,6 +445,44 @@ class Workflow:
         except BridgeError:
             raise unknown from None
         return receipt
+
+    async def capture_task(self, command: CaptureInput) -> CaptureResult:
+        self.require("capture_inbox")
+        fingerprint = self._fingerprint(["capture_inbox", command.title, command.notes])
+        unknown = BridgeError(
+            409, "CAPTURE_OUTCOME_UNKNOWN", "The task may already be in the Inbox. Verify it in Desktop before submitting a new request.",
+            outcome_unknown=True,
+        )
+        async with self._mutation():
+            saved = self.journal.lookup(command.request_id)
+            if saved is not None:
+                if saved.fingerprint != fingerprint:
+                    raise BridgeError(409, "REQUEST_ID_REUSED", "This request ID belongs to a different operation or input.")
+                if saved.task_id is None:
+                    raise unknown
+                return CaptureResult(created=True)
+            self._validate_notes(command.notes)
+            if not self.journal.reserve(command.request_id, fingerprint, INBOX_PROJECT):
+                raise BridgeError(409, "REQUEST_IN_PROGRESS", "Retry the original call with the same request ID.")
+            try:
+                task = await self.desktop.create(
+                    command.title, project_id=INBOX_PROJECT, notes=command.notes, parent_task_id=None, planning={},
+                )
+            except BridgeError as error:
+                if error.detail.outcome_unknown:
+                    raise unknown from None
+                self.journal.release(command.request_id)
+                raise
+            if (
+                task.title != command.title or task.project_id != INBOX_PROJECT or task.parent_id is not None
+                or (command.notes is not None and task.notes != command.notes)
+            ):
+                raise unknown
+            try:
+                self.journal.record_task(command.request_id, task.id)
+            except BridgeError:
+                raise unknown from None
+        return CaptureResult(created=True)
 
     async def create_task(self, command: CreateInput) -> Task:
         self.require("tasks_write")
