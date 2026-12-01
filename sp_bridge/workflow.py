@@ -135,7 +135,9 @@ class Workflow:
     async def start_work(self, command: StartInput) -> StartResult:
         async with self._mutation():
             if command.task_id is not None:
-                return await self._start_task(await self.desktop.task(command.task_id))
+                task = await self.desktop.task(command.task_id)
+                await self._start_task(task)
+                return StartResult(task=task, tracking=True)
 
             assert command.title is not None and command.request_id is not None
             project_id = command.project_id or INBOX_PROJECT
@@ -155,18 +157,14 @@ class Workflow:
                     502, "CREATED_TASK_DIFFERS", "The created task has a different title or project. "
                     "Inspect the returned task ID before starting it.", task_id=task.id,
                 )
-            try:
-                result = await self._start_task(task)
-            except BridgeError as error:
-                error.detail.task_id = task.id
-                raise
+            await self._start_task(task)
             try:
                 self.journal.record_start(command.request_id)
             except BridgeError as error:
                 error.detail.task_id = task.id
-                error.detail.tracking = result.tracking
+                error.detail.tracking = True
                 raise
-            return result
+            return StartResult(task=task, tracking=True)
 
     async def _saved_task(self, creation: Creation, fingerprint: str) -> Task:
         if creation.fingerprint != fingerprint:
@@ -233,21 +231,34 @@ class Workflow:
             outcome_unknown=True,
         )
 
-    async def _start_task(self, task: Task) -> StartResult:
-        if task.is_done or task.subtask_ids:
-            raise BridgeError(409, "TASK_NOT_TRACKABLE", "Choose an open task with no subtasks.", task_id=task.id)
-        status = await self.desktop.status()
-        self._check_can_start(status, task.id)
-        if status.current_task_id != task.id:
-            try:
-                await self.desktop.start(task.id)
-                confirmed = await self._status_after_timer_write()
-                if confirmed.current_task_id != task.id:
-                    raise self._timer_unconfirmed()
-            except BridgeError as error:
-                error.detail.task_id = task.id
-                raise
-        return StartResult(task=task, tracking=True)
+    async def start_timer(self, task_id: str) -> Status:
+        async with self._mutation():
+            return await self._start_task(await self.desktop.task(task_id), allow_remote_match=True)
+
+    async def _start_task(self, task: Task, *, allow_remote_match: bool = False) -> Status:
+        try:
+            status = await self.desktop.status()
+            remote = status.tracking_on_other_device
+            if (
+                allow_remote_match
+                and status.current_task_id is None
+                and remote is not None
+                and remote.task_id == task.id
+            ):
+                return status
+            self._check_can_start(status, task.id)
+            if status.current_task_id == task.id:
+                return status
+            if task.is_done or task.subtask_ids:
+                raise BridgeError(409, "TASK_NOT_TRACKABLE", "Choose an open task with no subtasks.")
+            await self.desktop.start(task.id)
+            confirmed = await self._status_after_timer_write()
+            if confirmed.current_task_id != task.id:
+                raise self._timer_unconfirmed()
+            return confirmed
+        except BridgeError as error:
+            error.detail.task_id = task.id
+            raise
 
     @staticmethod
     def _check_can_start(status: Status, task_id: str | None) -> None:
@@ -266,14 +277,19 @@ class Workflow:
     async def pause_work(self, task_id: str) -> PauseResult:
         async with self._mutation():
             await self.desktop.task(task_id)
-            stopped = await self._stop_selected(task_id, reject_other_local=True)
+            _, stopped = await self._stop_selected(task_id, reject_other_local=True)
             return PauseResult(task_id=task_id, timer_stopped=stopped)
+
+    async def stop_timer(self, task_id: str) -> Status:
+        async with self._mutation():
+            status, _ = await self._stop_selected(task_id, reject_other_local=True)
+            return status
 
     async def finish_work(self, command: FinishInput) -> FinishResult:
         async with self._mutation():
             task_id = command.task_id
             task = await self.desktop.task(task_id)
-            stopped = await self._stop_selected(task_id, reject_other_local=False)
+            _, stopped = await self._stop_selected(task_id, reject_other_local=False)
             try:
                 if stopped:
                     task = await self.desktop.task(task_id)
@@ -293,7 +309,7 @@ class Workflow:
                 raise
             return FinishResult(task=task, timer_stopped=stopped)
 
-    async def _stop_selected(self, task_id: str, *, reject_other_local: bool) -> bool:
+    async def _stop_selected(self, task_id: str, *, reject_other_local: bool) -> tuple[Status, bool]:
         status = await self.desktop.status()
         remote = status.tracking_on_other_device
         if remote is not None and remote.task_id in (None, task_id):
@@ -310,13 +326,13 @@ class Workflow:
             except BridgeError as error:
                 error.detail.task_id = task_id
                 raise
-            return True
+            return confirmed, True
         if reject_other_local and status.current_task_id is not None:
             raise BridgeError(
                 409, "OTHER_TASK_ACTIVE", "The selected task is not the one currently tracked.",
                 task_id=task_id, active_task_id=status.current_task_id,
             )
-        return False
+        return status, False
 
     async def _status_after_timer_write(self) -> Status:
         try:

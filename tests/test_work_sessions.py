@@ -26,6 +26,7 @@ class DesktopSimulation:
         self.create_loses_response = False
         self.patch_loses_response = False
         self.reject_start = False
+        self.ignore_timer_writes = False
         self.status_delay = 0.0
         self.archived_projects: set[str] = set()
         self.parent_project_on_create: str | None = None
@@ -99,8 +100,9 @@ class DesktopSimulation:
             return self.ok(task, 201)
         if path == "task-control/stop" and request.method == "POST":
             assert self.current is not None
-            self.tasks[self.current]["timeSpent"] += 15000
-            self.current = None
+            if not self.ignore_timer_writes:
+                self.tasks[self.current]["timeSpent"] += 15000
+                self.current = None
             return self.ok({"currentTaskId": None})
         if path.startswith("tasks/"):
             parts = path.split("/")
@@ -110,8 +112,9 @@ class DesktopSimulation:
             if len(parts) == 3 and parts[2] == "start" and request.method == "POST":
                 if self.reject_start:
                     return self.error("APP_NOT_READY", 503)
-                self.current = task["id"]
-                return self.ok({"currentTaskId": self.current})
+                if not self.ignore_timer_writes:
+                    self.current = task["id"]
+                return self.ok({"currentTaskId": task["id"]})
             if len(parts) == 2 and request.method == "GET":
                 assert request.query_params.get("source") == "active"
                 if task["projectId"] in self.archived_projects:
@@ -149,7 +152,8 @@ class WorkSessionsTest(IsolatedAsyncioTestCase):
         ) as client:
             yield app, client
 
-    async def test_mcp_starts_and_finishes_same_task_rest_can_read(self):
+    @asynccontextmanager
+    async def mcp_session(self):
         async with (
             self.bridge() as (app, rest),
             httpx2.AsyncClient(transport=httpx2.ASGITransport(app=app), headers=self.headers) as mcp_http,
@@ -157,8 +161,12 @@ class WorkSessionsTest(IsolatedAsyncioTestCase):
             ClientSession(*streams, read_timeout_seconds=8) as session,
         ):
             await session.initialize()
+            yield session, rest
+
+    async def test_mcp_starts_and_finishes_same_task_rest_can_read(self):
+        async with self.mcp_session() as (session, rest):
             tools = await session.list_tools()
-            self.assertEqual(len(tools.tools), 10)
+            self.assertEqual(len(tools.tools), 12)
             projects = await session.call_tool("list_projects", {})
             self.assertFalse(projects.is_error, projects.content)
             prompt = await session.get_prompt("work_session")
@@ -190,6 +198,80 @@ class WorkSessionsTest(IsolatedAsyncioTestCase):
             ("POST", "tasks"), ("POST", "tasks/task-1/start"), ("PATCH", "tasks/task-1"),
             ("POST", "task-control/stop"), ("PATCH", "tasks/task-1"),
         ])
+
+    async def test_direct_timer_tools_verify_saved_state_and_refuse_a_local_switch(self):
+        task = self.desktop.add_task()
+        other = self.desktop.add_task()
+        async with self.mcp_session() as (session, _):
+            selected = {"task_id": task["id"]}
+            start = await session.call_tool("start_timer", selected)
+            self.assertFalse(start.is_error, start.content)
+            self.assertEqual(start.structured_content, {
+                "current_task_id": task["id"], "tracking_on_other_device": None,
+            })
+            task["isDone"] = True  # The app can mark a running task done.
+            retry = await session.call_tool("start_timer", selected)
+            self.assertFalse(retry.is_error, retry.content)
+            self.assertEqual(retry.structured_content, start.structured_content)
+            for tool in ("start_timer", "stop_timer"):
+                conflict = await session.call_tool(tool, {"task_id": other["id"]})
+                self.assertTrue(conflict.is_error)
+                message = conflict.content[0]
+                assert isinstance(message, TextContent)
+                self.assertIn("OTHER_TASK_ACTIVE", message.text)
+                self.assertEqual(self.desktop.current, task["id"])
+            self.desktop.archived_projects.add(task["projectId"])
+            hidden = await session.call_tool("get_task", selected)
+            self.assertTrue(hidden.is_error)
+            for _ in range(2):
+                stop = await session.call_tool("stop_timer", selected)
+                self.assertFalse(stop.is_error, stop.content)
+                self.assertEqual(stop.structured_content, {"current_task_id": None, "tracking_on_other_device": None})
+            status = await session.call_tool("get_status", {})
+            self.assertFalse(status.is_error, status.content)
+            self.assertEqual(status.structured_content, stop.structured_content)
+        self.assertEqual(self.desktop.writes, [("POST", "tasks/task-1/start"), ("POST", "task-control/stop")])
+
+    async def test_direct_timer_tools_respect_supersync_tracking(self):
+        task = self.desktop.add_task()
+        other = self.desktop.add_task()
+        selected = {"task_id": task["id"]}
+        async with self.mcp_session() as (session, _):
+            for remote_id in (other["id"], None):
+                self.desktop.remote = {"taskId": remote_id, "deviceLabel": "Browser", "sinceTs": 10}
+                conflict = await session.call_tool("start_timer", selected)
+                self.assertTrue(conflict.is_error)
+                message = conflict.content[0]
+                assert isinstance(message, TextContent)
+                self.assertIn("REMOTE_TIMER_ACTIVE", message.text)
+                self.assertIn("Browser", message.text)
+            self.desktop.remote = {"taskId": task["id"], "deviceLabel": "Browser", "sinceTs": 10}
+            retry = await session.call_tool("start_timer", selected)
+            self.assertFalse(retry.is_error, retry.content)
+            self.assertEqual(retry.structured_content, {
+                "current_task_id": None, "tracking_on_other_device": {"task_id": task["id"], "device_label": "Browser"},
+            })
+            remote_stop = await session.call_tool("stop_timer", selected)
+            self.assertTrue(remote_stop.is_error)
+            message = remote_stop.content[0]
+            assert isinstance(message, TextContent)
+            self.assertIn("REMOTE_TIMER_ACTIVE", message.text)
+        self.assertEqual(self.desktop.writes, [])
+
+    async def test_direct_timer_tools_require_saved_state_after_desktop_acknowledges_write(self):
+        task = self.desktop.add_task()
+        selected = {"task_id": task["id"]}
+        self.desktop.ignore_timer_writes = True
+        async with self.mcp_session() as (session, _):
+            for tool, current in (("start_timer", None), ("stop_timer", task["id"])):
+                self.desktop.current = current
+                result = await session.call_tool(tool, selected)
+                self.assertTrue(result.is_error)
+                message = result.content[0]
+                assert isinstance(message, TextContent)
+                self.assertIn("TIMER_STATE_UNCONFIRMED", message.text)
+                self.assertEqual(self.desktop.current, current)
+        self.assertEqual(self.desktop.writes, [("POST", "tasks/task-1/start"), ("POST", "task-control/stop")])
 
     async def test_remote_and_local_conflicts_leave_timers_alone(self):
         task = self.desktop.add_task()
@@ -242,13 +324,7 @@ class WorkSessionsTest(IsolatedAsyncioTestCase):
         task = self.desktop.add_task(notes="Existing notes")
         task_id = task["id"]
         self.desktop.current = task_id
-        async with (
-            self.bridge() as (app, rest),
-            httpx2.AsyncClient(transport=httpx2.ASGITransport(app=app), headers=self.headers) as mcp_http,
-            streamable_http_client(f"{self.base_url}/mcp", http_client=mcp_http) as streams,
-            ClientSession(*streams, read_timeout_seconds=8) as session,
-        ):
-            await session.initialize()
+        async with self.mcp_session() as (session, rest):
             for _ in range(2):
                 done = await session.call_tool("set_task_done", {"task_id": task_id, "is_done": True})
                 self.assertFalse(done.is_error, done.content)
@@ -273,13 +349,7 @@ class WorkSessionsTest(IsolatedAsyncioTestCase):
             "title": "آزمایش Session", "notes": "- [ ] بررسی Session پس از ورود با SSO",
             "request_id": "child-create", "parent_task_id": parent["id"],
         }
-        async with (
-            self.bridge() as (app, _),
-            httpx2.AsyncClient(transport=httpx2.ASGITransport(app=app), headers=self.headers) as mcp_http,
-            streamable_http_client(f"{self.base_url}/mcp", http_client=mcp_http) as streams,
-            ClientSession(*streams, read_timeout_seconds=8) as session,
-        ):
-            await session.initialize()
+        async with self.mcp_session() as (session, _):
             child = await session.call_tool("create_task", command)
             self.assertFalse(child.is_error, child.content)
             saved = child.structured_content

@@ -62,6 +62,10 @@ asked to change. Confirm the saved title or notes after the write.
 
 Completion: when asked to mark a task done or reopen it, call set_task_done on the selected task ID.
 Use is_done=true to mark done or is_done=false to reopen, and report the saved state.
+
+Tracking: when explicitly asked to start or stop the timer for an existing task, resolve its ID and
+call start_timer or stop_timer. Use get_status to verify the current task and any SuperSync tracking.
+If there is a conflict, report the active task or device and leave the timer alone.
 """
 
 WORK_SESSION = """Manage a timer only when the user explicitly requests tracking, pausing, or ending a tracked session.
@@ -170,6 +174,24 @@ def create_mcp(workflow: Callable[[], Workflow], *, task_only: bool = False) -> 
         A running timer continues, matching Super Productivity's Done button.
         """
         return await _invoke(workflow().set_task_done(task_id, is_done))
+
+    @server.tool()
+    async def start_timer(task_id: Identifier) -> Status:
+        """Start the selected task's timer and return the verified current_task_id.
+
+        If the same task is already tracked, return its status. Another local or SuperSync timer
+        produces a conflict.
+        """
+        return await _invoke(workflow().start_timer(task_id))
+
+    @server.tool()
+    async def stop_timer(task_id: Identifier) -> Status:
+        """Stop the timer for the selected local task and return verified tracking status.
+
+        If tracking is idle, return status. If another local task is active or the selected task is
+        tracked remotely, report a conflict.
+        """
+        return await _invoke(workflow().stop_timer(task_id))
 
     if task_only:
         return server

@@ -49,7 +49,7 @@ As a user, I want the assistant to produce a useful work log from what I actuall
 - **6.1** WHEN an agent supplies a title, checklist notes, an optional project ID and a request ID, the bridge SHALL create an open task and return its ID. It SHALL use the Inbox by default and leave timer state untouched, including while another task is tracked.
 - **6.2** The bridge SHALL reuse the creation journal to recover a retried create request. A request ID used for `create_task` SHALL remain distinct from a request for `start_work`.
 - **6.3** WHEN the user asks to polish a specific task, the assistant SHALL search for that task, read its full notes, resolve ambiguous matches with the user and update the requested fields using the selected task ID. The assistant SHALL preserve facts, links and checklist state unless the user asks to change them.
-- **6.4** A task-only stdio server SHALL expose task search, detail, project selection, creation, editing and explicit completion. Its catalog SHALL exclude work-session timer controls. Set up Codex and Hermes Agent with this catalog.
+- **6.4** A task-only stdio server SHALL expose task search, detail, project selection, creation, editing, explicit completion and timer controls for an existing task. Set up Codex and Hermes Agent with this catalog.
 
 ## 7. Use checklists in task descriptions
 
@@ -65,3 +65,9 @@ As a user, I want the assistant to produce a useful work log from what I actuall
 - **8.3** WHEN `create_task` receives a valid `parent_task_id`, the bridge SHALL create a direct child through the desktop API, inherit the parent's project, and return the child ID and parent ID. `get_task` on the parent SHALL show the child in `subtask_ids`.
 - **8.4** IF the parent is missing, inactive, or itself a child, or both `parent_task_id` and `project_id` are supplied, THEN the bridge SHALL return an error before creating a task.
 - **8.5** The bridge SHALL use the existing request journal for child creation. Retrying with the same request ID and inputs SHALL return the same child when the outcome is known. Changing the parent or other creation input under the same ID SHALL return a conflict.
+
+## 9. Start and stop a selected task's timer
+
+- **9.1** WHEN a caller specifies an existing task ID through `start_timer`, the bridge SHALL start that exact task's native timer and return the verified `current_task_id`. WHEN that task is already tracked, the bridge SHALL return the observed status without starting another timer, including when SuperSync identifies the selected task as running on another device.
+- **9.2** IF Desktop reports another locally tracked task or SuperSync reports an active timer for a different or unknown task, THEN `start_timer` SHALL return a conflict before sending a write.
+- **9.3** WHEN `stop_timer` targets the active local task, the bridge SHALL stop it and return the verified local and remote states. IF Desktop is idle, THEN it SHALL return status without a write. IF a different local task is tracked or the selected timer may be running remotely, THEN it SHALL report a conflict without stopping another timer.

@@ -116,7 +116,7 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
     setup.add_argument("--mcp-json", type=Path, metavar="PATH", help="Add an agent entry to this JSON file.")
     commands.add_parser("check", help="Check the connection to Desktop with a read-only request.")
     stdio = commands.add_parser("stdio", help="Run MCP over stdio for a local assistant.")
-    stdio.add_argument("--task-only", action="store_true", help="Expose task tools without timer controls.")
+    stdio.add_argument("--task-only", action="store_true", help="Expose task tools and timers for existing tasks.")
     parser.set_defaults(mode="serve", port=8765, mcp_json=None)
     args = parser.parse_args(argv)
     if not 1 <= args.port <= 65535:

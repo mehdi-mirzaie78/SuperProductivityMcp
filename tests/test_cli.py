@@ -133,8 +133,11 @@ class InstalledStdioTest(IsolatedAsyncioTestCase):
                 tools = {tool.name: tool for tool in (await session.list_tools()).tools}
                 self.assertEqual(set(tools), {
                     "get_status", "list_tasks", "list_projects", "get_task", "create_task", "update_task", "set_task_done",
+                    "start_timer", "stop_timer",
                 })
                 self.assertEqual(set(tools["set_task_done"].input_schema["required"]), {"task_id", "is_done"})
+                for name in ("start_timer", "stop_timer"):
+                    self.assertEqual(tools[name].input_schema["required"], ["task_id"])
                 annotations = tools["get_status"].annotations
                 assert annotations is not None
                 self.assertIs(annotations.read_only_hint, True)
